@@ -1966,10 +1966,12 @@ function FieldMap({
   const containerRef = useRef(null);
   const mapRef = useRef(null);
   const layersRef = useRef({});
-  const tileLayerRef = useRef(null);
-  const [basemap, setBasemap] = useState('osm');
+  const tileGroupRef = useRef(null);
+  const [basemap, setBasemap] = useState(() => mapViewRef.current?.basemap || 'plan');
   const [showLegend, setShowLegend] = useState(false);
-  const [presetId, setPresetId] = useState('dakar_medina');
+  const [presetId, setPresetId] = useState(() => mapViewRef.current?.presetId || 'dakar_medina');
+  const [currentZoom, setCurrentZoom] = useState(() => mapViewRef.current?.zoom || 16);
+  const [planProviderIdx, setPlanProviderIdx] = useState(0);
   const [tileOfflineFallback, setTileOfflineFallback] = useState(false);
   const [layerVis, setLayerVis] = useState({
     reseau: true,
@@ -1989,6 +1991,10 @@ function FieldMap({
   useEffect(() => {
     onSelectRef.current = onSelectEntity;
   }, [onSelectEntity]);
+
+  useEffect(() => {
+    mapViewRef.current = { ...(mapViewRef.current || {}), basemap };
+  }, [basemap, mapViewRef]);
 
   // Initialisation Leaflet + nettoyage strict au démontage + ResizeObserver
   useEffect(() => {
@@ -2025,7 +2031,7 @@ function FieldMap({
         ctx.moveTo(0, 0);
         ctx.lineTo(size.x, 0);
         ctx.moveTo(0, 0);
-        ctx.lineTo(0, size.y);
+        ctx.lineTo(size.x, size.y);
         ctx.stroke();
         ctx.strokeStyle = isSun ? '#e2e8f0' : '#dbe3ec';
         ctx.lineWidth = 0.5;
@@ -2045,8 +2051,8 @@ function FieldMap({
     });
     const offlineGrid = new OfflineGrid({ zIndex: 1 }).addTo(map);
 
-    // Fond vectoriel Sénégal (contour + labels villes pour lecture hors-ligne)
-    const senegalGroup = L.layerGroup().addTo(map);
+    // Fond vectoriel Sénégal (contour + labels villes affiché uniquement en mode hors-ligne / repli)
+    const senegalGroup = L.layerGroup();
     L.polygon(SENEGAL_OUTLINE, {
       color: '#64748b',
       weight: 1.5,
@@ -2067,7 +2073,7 @@ function FieldMap({
         interactive: false,
         icon: L.divIcon({
           className: 'rgcs-div-icon',
-          html: `<div style="transform:translate(-50%,-150%);white-space:nowrap;font-size:10px;font-weight:800;letter-spacing:0.06em;color:#334155;background:rgba(255,255,255,0.85);padding:1px 6px;border-radius:4px;border:1px solid #cbd5e1;">${name}</div>`,
+          html: `<div style="transform:translate(-50%,-150%);white-space:nowrap;font-size:10px;font-weight:800;letter-spacing:0.06em;color:#334155;background:rgba(255,255,255,0.88);padding:1px 6px;border-radius:4px;border:1px solid #cbd5e1;">${name}</div>`,
         }),
       }).addTo(senegalGroup);
     });
@@ -2086,10 +2092,18 @@ function FieldMap({
       onMapClickRef.current?.(e.latlng.lat, e.latlng.lng);
     });
 
-    map.on('moveend zoomend', () => {
+    const syncViewport = () => {
       const c = map.getCenter();
-      mapViewRef.current = { center: [c.lat, c.lng], zoom: map.getZoom() };
-    });
+      const z = map.getZoom();
+      setCurrentZoom(z);
+      const matched = MAP_PRESETS.find(
+        (p) => Math.abs(p.zoom - z) <= 1 && Math.abs(p.center[0] - c.lat) < (z <= 8 ? 1.5 : 0.03) && Math.abs(p.center[1] - c.lng) < (z <= 8 ? 1.5 : 0.03)
+      );
+      const nextPreset = matched ? matched.id : 'custom';
+      setPresetId(nextPreset);
+      mapViewRef.current = { ...(mapViewRef.current || {}), center: [c.lat, c.lng], zoom: z, presetId: nextPreset };
+    };
+    map.on('moveend zoomend', syncViewport);
 
     mapRef.current = map;
 
@@ -2105,7 +2119,7 @@ function FieldMap({
       ro.disconnect();
       map.remove();
       mapRef.current = null;
-      tileLayerRef.current = null;
+      tileGroupRef.current = null;
     };
   }, [mapViewRef]);
 
@@ -2128,13 +2142,24 @@ function FieldMap({
     }
   }, [sunlightMode]);
 
-  // Gestion fond de carte (OSM / Satellite Esri / Hors-ligne)
+  // Affichage du fond vectoriel Sénégal uniquement hors-ligne ou en repli tuiles
+  useEffect(() => {
+    const map = mapRef.current;
+    const sg = layersRef.current.senegalGroup;
+    if (!map || !sg) return;
+    const showOffline = !isOnline || basemap === 'offline' || tileOfflineFallback;
+    if (showOffline && !map.hasLayer(sg)) sg.addTo(map);
+    else if (!showOffline && map.hasLayer(sg)) map.removeLayer(sg);
+  }, [isOnline, basemap, tileOfflineFallback]);
+
+  // Gestion fond de carte (Esri ArcGIS World Street Map / World Imagery + labels / Hors-ligne)
+  // Évite tile.openstreetmap.org qui renvoie HTTP 403 dans les environnements proxifiés
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
-    if (tileLayerRef.current) {
-      map.removeLayer(tileLayerRef.current);
-      tileLayerRef.current = null;
+    if (tileGroupRef.current) {
+      map.removeLayer(tileGroupRef.current);
+      tileGroupRef.current = null;
     }
     setTileOfflineFallback(false);
 
@@ -2142,26 +2167,73 @@ function FieldMap({
       return;
     }
 
-    const url =
-      basemap === 'satellite'
-        ? 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'
-        : 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png';
-    const attribution =
-      basemap === 'satellite'
-        ? 'Esri World Imagery'
-        : '&copy; OpenStreetMap contributors';
+    const planProviders = [
+      {
+        url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}',
+        attribution: 'Tiles &copy; Esri &mdash; ArcGIS World Street Map',
+      },
+      {
+        url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}',
+        attribution: 'Tiles &copy; Esri &mdash; ArcGIS World Topo Map',
+      },
+    ];
 
-    const tl = L.tileLayer(url, {
-      maxZoom: 19,
-      attribution,
-      errorTileUrl: TRANSPARENT_TILE,
-      zIndex: 2,
-      opacity: sunlightMode ? 0.85 : 1,
-    });
-    tl.on('tileerror', () => setTileOfflineFallback(true));
-    tl.addTo(map);
-    tileLayerRef.current = tl;
-  }, [basemap, isOnline, sunlightMode]);
+    const group = L.layerGroup();
+    let errorCount = 0;
+
+    if (basemap === 'satellite') {
+      const imgLayer = L.tileLayer(
+        'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+        {
+          maxNativeZoom: 18,
+          maxZoom: 20,
+          attribution: 'Tiles &copy; Esri &mdash; Source: Esri, Maxar, Earthstar Geographics',
+          errorTileUrl: TRANSPARENT_TILE,
+          zIndex: 2,
+          opacity: sunlightMode ? 0.9 : 1,
+        }
+      );
+      imgLayer.on('tileerror', () => {
+        errorCount += 1;
+        if (errorCount >= 3) setTileOfflineFallback(true);
+      });
+      imgLayer.addTo(group);
+
+      // Surcouche noms de lieux & routes pour repérage terrain sur satellite
+      L.tileLayer(
+        'https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}',
+        { maxNativeZoom: 18, maxZoom: 20, errorTileUrl: TRANSPARENT_TILE, zIndex: 3, opacity: 0.9 }
+      ).addTo(group);
+      L.tileLayer(
+        'https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}',
+        { maxNativeZoom: 18, maxZoom: 20, errorTileUrl: TRANSPARENT_TILE, zIndex: 3, opacity: 0.6 }
+      ).addTo(group);
+    } else {
+      const provider = planProviders[Math.min(planProviderIdx, planProviders.length - 1)];
+      const tl = L.tileLayer(provider.url, {
+        maxNativeZoom: 18,
+        maxZoom: 20,
+        attribution: provider.attribution,
+        errorTileUrl: TRANSPARENT_TILE,
+        zIndex: 2,
+        opacity: sunlightMode ? 0.88 : 1,
+      });
+      tl.on('tileerror', () => {
+        errorCount += 1;
+        if (errorCount === 3) {
+          if (planProviderIdx < planProviders.length - 1) {
+            setPlanProviderIdx((i) => i + 1);
+          } else {
+            setTileOfflineFallback(true);
+          }
+        }
+      });
+      tl.addTo(group);
+    }
+
+    group.addTo(map);
+    tileGroupRef.current = group;
+  }, [basemap, isOnline, sunlightMode, planProviderIdx]);
 
   // Déplacement ciblé (clic erreur N1, sélection poste/ville)
   useEffect(() => {
@@ -2201,8 +2273,8 @@ function FieldMap({
       return OBJECT_TYPE_MAP[e.type]?.color || '#1d4ed8';
     };
 
-    // 1. Tronçons BT (continu = aérien, pointillé = souterrain)
-    if (layerVis.reseau) {
+    // 1. Tronçons BT (continu = aérien, pointillé = souterrain) — masqués au dézoom national (< 11)
+    if (layerVis.reseau && currentZoom >= 11) {
       entities
         .filter((e) => e.type === 'TRONCON_BT' && Array.isArray(e.coords) && e.coords.length >= 2)
         .forEach((trc) => {
@@ -2239,8 +2311,8 @@ function FieldMap({
         });
     }
 
-    // 2. Branchements automatiques (chaque compteur relié à son support/coffret parent)
-    if (layerVis.branchements) {
+    // 2. Branchements automatiques (chaque compteur relié à son support/coffret parent) — masqués au dézoom (< 14)
+    if (layerVis.branchements && currentZoom >= 14) {
       entities
         .filter((e) => e.type === 'COMPTEUR')
         .forEach((cpt) => {
@@ -2265,9 +2337,10 @@ function FieldMap({
         });
     }
 
-    // 3. Points SIG
+    // 3. Points SIG (désencombrement automatique à l'échelle nationale < z12 : seuls les Postes HTA/BT restent affichés)
     entities.forEach((e) => {
       if (e.type === 'TRONCON_BT' || e.type === 'DEPART_BT' || e.type === 'BRANCHEMENT' || e.type === 'PDL') return;
+      if (currentZoom < 12 && e.type !== 'POSTE_HTA_BT') return;
       if (e.type === 'POSTE_HTA_BT' && !layerVis.postes) return;
       if ((e.type === 'TRANSFORMATEUR' || e.type === 'TABLEAU_BT' || e.type === 'ECLAIRAGE_PUBLIC' || e.type === 'SOURCE_ISOLEE') && !layerVis.annexes) return;
       if ((e.type === 'SUPPORT_NICHE' || e.type === 'COFFRET') && !layerVis.supports) return;
@@ -2281,9 +2354,10 @@ function FieldMap({
       let size = [22, 22];
 
       if (e.type === 'POSTE_HTA_BT') {
-        size = [32, 32];
+        const s = currentZoom < 10 ? 26 : 32;
+        size = [s, s];
         const border = isSel ? '#facc15' : hasErr ? '#dc2626' : '#ffffff';
-        html = `<div style="width:32px;height:32px;border-radius:7px;background:#0f172a;border:3px solid ${border};box-shadow:0 3px 8px rgba(0,0,0,0.4);display:flex;align-items:center;justify-content:center;color:#facc15;font-weight:900;font-size:13px;">⚡</div>`;
+        html = `<div style="width:${s}px;height:${s}px;border-radius:7px;background:#0f172a;border:3px solid ${border};box-shadow:0 3px 8px rgba(0,0,0,0.4);display:flex;align-items:center;justify-content:center;color:#facc15;font-weight:900;font-size:${currentZoom < 10 ? 11 : 13}px;">⚡</div>`;
       } else if (e.type === 'SUPPORT_NICHE') {
         size = [16, 16];
         const isNiche = String(e.attrs?.typologie || '').toLowerCase().includes('niche');
@@ -2331,6 +2405,9 @@ function FieldMap({
       marker.on('click', (ev) => {
         if (!captureMode) {
           L.DomEvent.stopPropagation(ev);
+          if (e.type === 'POSTE_HTA_BT' && map.getZoom() < 12) {
+            map.flyTo([e.lat, e.lon], 16, { duration: 0.45 });
+          }
           onSelectRef.current?.(e.id);
         }
       });
@@ -2367,7 +2444,7 @@ function FieldMap({
           m.addTo(anomGroup);
         });
     }
-  }, [entities, entityMap, anomalies, selectedEntityId, selectedDepartId, layerVis, captureMode, sunlightMode, errorEntityIds]);
+  }, [entities, entityMap, anomalies, selectedEntityId, selectedDepartId, layerVis, captureMode, sunlightMode, errorEntityIds, currentZoom]);
 
   // Rendu tracé brouillon en cours (Tronçon BT / Branchement)
   useEffect(() => {
@@ -2386,6 +2463,7 @@ function FieldMap({
   }, [captureMode, draftCoords]);
 
   const handlePresetChange = (id) => {
+    if (id === 'custom') return;
     setPresetId(id);
     const p = MAP_PRESETS.find((x) => x.id === id);
     if (p && mapRef.current) {
@@ -2443,6 +2521,9 @@ function FieldMap({
             onChange={(e) => handlePresetChange(e.target.value)}
             className="text-xs font-bold text-slate-800 bg-transparent outline-none py-1 pr-1 max-w-[200px] sm:max-w-[240px]"
           >
+            {presetId === 'custom' && (
+              <option value="custom">Vue libre (zoom {currentZoom})</option>
+            )}
             {MAP_PRESETS.map((p) => (
               <option key={p.id} value={p.id}>
                 {p.label}
@@ -2453,23 +2534,29 @@ function FieldMap({
 
         <div className="flex items-center bg-white/95 backdrop-blur border border-slate-300 rounded-xl shadow-md p-0.5 sl-card">
           {[
-            { id: 'osm', label: 'Plan' },
+            { id: 'plan', label: 'Plan' },
             { id: 'satellite', label: 'Satellite' },
             { id: 'offline', label: 'Hors-ligne' },
-          ].map((b) => (
-            <button
-              key={b.id}
-              type="button"
-              onClick={() => setBasemap(b.id)}
-              className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold transition ${
-                basemap === b.id || (!isOnline && b.id === 'offline')
-                  ? 'bg-slate-900 text-white'
-                  : 'text-slate-700 hover:bg-slate-100'
-              }`}
-            >
-              {b.label}
-            </button>
-          ))}
+          ].map((b) => {
+            const activeBm = !isOnline ? 'offline' : basemap;
+            return (
+              <button
+                key={b.id}
+                type="button"
+                onClick={() => {
+                  if (b.id === 'plan') setPlanProviderIdx(0);
+                  setBasemap(b.id);
+                }}
+                className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold transition ${
+                  activeBm === b.id
+                    ? 'bg-slate-900 text-white'
+                    : 'text-slate-700 hover:bg-slate-100'
+                }`}
+              >
+                {b.label}
+              </button>
+            );
+          })}
         </div>
 
         {(!isOnline || tileOfflineFallback || basemap === 'offline') && (
@@ -4597,7 +4684,7 @@ export default function App() {
                       >
                         <div className="min-w-0">
                           <p className="font-extrabold truncate">{p.label}</p>
-                          <p className={`text-[10px] font-mono ${active ? 'text-slate-300' : 'text-slate-500'}`}>
+                          <p className={`text-[10px] font-mono truncate ${active ? 'text-slate-300' : 'text-slate-500'}`}>
                             {p.code} · {p.delegation} · {p.attrs?.typePoste} · {p.attrs?.puissanceKva} kVA
                           </p>
                         </div>
