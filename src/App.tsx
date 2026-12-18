@@ -7,7 +7,9 @@ import {
   ChevronLeft,
   ChevronRight,
   ClipboardCheck,
+  Crosshair,
   Database,
+  DownloadCloud,
   Flag,
   GitBranch,
   HardHat,
@@ -28,7 +30,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { apiClient } from './api/client';
+import { apiClient, setApiBaseUrl } from './api/client';
 import { ArcGisConnector } from './components/ArcGisConnector';
 import { AuthModal } from './components/AuthModal';
 import { BarcodeScannerModal } from './components/BarcodeScannerModal';
@@ -53,6 +55,7 @@ import {
   ROLES,
 } from './domain/constants';
 import {
+  averageCoordinates,
   buildEntityIndexes,
   buildSenelecPhotoName,
   computeDepartEngineering,
@@ -64,6 +67,7 @@ import {
   generateEntityId,
   generateGlobalId,
   getDescendantIds,
+  haversineMeters,
   splitPolylineAtPoint,
 } from './domain/engineering';
 import { evaluateQualityReport } from './domain/qualityRules';
@@ -85,15 +89,24 @@ import type {
 } from './domain/types';
 import {
   buildGnssMetadata,
+  getMdmManagedConfig,
   getOrCreateDeviceId,
   watchRealGnss,
   type LiveGpsReading,
 } from './native/androidBridge';
 import {
+  blobToBase64,
+  dataUrlToBase64,
+  getPhotoBlob,
   loadWorkspaceNormalized,
   saveWorkspaceNormalized,
   wipeAllLocalData,
 } from './storage/normalizedDb';
+
+const ALLOW_OFFLINE_DEMO = Boolean(
+  import.meta.env?.DEV ||
+  (import.meta as unknown as { env?: Record<string, string | undefined> })?.env?.VITE_ENABLE_DEMO_SESSION === 'true'
+);
 
 const ROLE_ICONS: Record<RoleId, React.ComponentType<{ className?: string }>> = {
   poste: Zap,
@@ -123,14 +136,23 @@ export default function App() {
   const [storageBytes, setStorageBytes] = useState(0);
   const [ws, setWs] = useState<WorkspaceState>(() => createSeedWorkspace());
   const [smartForms, setSmartForms] = useState<Record<ObjectTypeKey, SmartFormSchema>>(DEFAULT_SMART_FORMS);
-  const [deletedIdsQueue, setDeletedIdsQueue] = useState<string[]>([]);
+  const [encryptionPassphrase, setEncryptionPassphrase] = useState('');
+  const [vaultLocked, setVaultLocked] = useState(false);
+  const [unlockInput, setUnlockInput] = useState('');
+  const [unlockError, setUnlockError] = useState('');
+  const [mdmAllowExport, setMdmAllowExport] = useState<boolean | null>(null);
+  const [syncIssues, setSyncIssues] = useState<{
+    conflicts: { id: string; serial: string; existingEntityId: string; delegation: string }[];
+    rejected: { id: string; reason: string }[];
+  } | null>(null);
 
-  // Session nominative (par défaut session locale démo pour accès immédiat ; connexion JWT + RBAC dans AuthModal)
-  const [session, setSession] = useState<UserSession>(() => {
+  // Session nominative (en prod : connexion JWT obligatoire ; en dev/preview : démo locale admin.sig autorisée)
+  const [session, setSession] = useState<UserSession | null>(() => {
     try {
       const saved = typeof localStorage !== 'undefined' ? localStorage.getItem('rgcs_session_v2') : null;
       if (saved) return JSON.parse(saved) as UserSession;
     } catch { /* ignore */ }
+    if (!ALLOW_OFFLINE_DEMO) return null;
     return {
       username: 'admin.sig',
       fullName: 'Administrateur SIG / DSI (Démo)',
@@ -143,8 +165,21 @@ export default function App() {
       deviceId,
     };
   });
+  const activeSession: UserSession = session || {
+    username: 'invite',
+    fullName: 'Authentification requise',
+    role: 'AGENT_DEPART',
+    delegation: 'Dakar',
+    token: null,
+    charterAccepted: false,
+    mode: 'OFFLINE_LOCAL',
+    deviceId,
+  };
   const [backendReachable, setBackendReachable] = useState(false);
   const [bloomFilter, setBloomFilter] = useState<SerialBloomFilter | null>(null);
+  const [serverSerialCheck, setServerSerialCheck] = useState<string | null>(null);
+  const [gpsAvgCount, setGpsAvgCount] = useState<number | null>(null);
+  const liveGpsRef = useRef<LiveGpsReading | null>(null);
 
   // UI state
   const [activeRole, setActiveRole] = useState<RoleId>('depart');
@@ -153,6 +188,7 @@ export default function App() {
   const [isSyncing, setIsSyncing] = useState(false);
   const [gnssFallbackM, setGnssFallbackM] = useState(2.1);
   const [liveGps, setLiveGps] = useState<LiveGpsReading | null>(null);
+  liveGpsRef.current = liveGps;
   const [sunlightMode, setSunlightMode] = useState(false);
   const [panelOpen, setPanelOpen] = useState(true);
   const [layoutTick, setLayoutTick] = useState(0);
@@ -196,12 +232,16 @@ export default function App() {
     toastTimer.current = window.setTimeout(() => setToast(null), 4000);
   }, []);
 
-  // Hydratation IndexedDB v2 normalisée
+  // Hydratation IndexedDB v2 normalisée (détecte aussi un coffre chiffré AES-GCM 256)
   useEffect(() => {
     let active = true;
-    loadWorkspaceNormalized().then(({ data, engine }) => {
+    loadWorkspaceNormalized().then(({ data, engine, locked }) => {
       if (!active) return;
       setStorageEngine(engine);
+      if (locked) {
+        setVaultLocked(true);
+        return;
+      }
       if (data && Array.isArray(data.entities) && data.entities.length > 0) {
         const seed = createSeedWorkspace();
         setWs({ ...seed, ...data });
@@ -211,46 +251,70 @@ export default function App() {
     return () => { active = false; };
   }, []);
 
-  // Sauvegarde normalisée debounced
+  // Sauvegarde normalisée différentielle debounced (avec chiffrement AES-GCM si phrase active)
   useEffect(() => {
-    if (!hydrated) return undefined;
+    if (!hydrated || vaultLocked) return undefined;
     const t = window.setTimeout(() => {
-      saveWorkspaceNormalized(ws).then(({ engine, bytes }) => {
+      saveWorkspaceNormalized(ws, encryptionPassphrase || undefined).then(({ engine, bytes }) => {
         setStorageEngine(engine);
         setStorageBytes(bytes);
       });
     }, 350);
     return () => window.clearTimeout(t);
-  }, [hydrated, ws]);
+  }, [hydrated, vaultLocked, ws, encryptionPassphrase]);
 
-  // Ping API backend + écoute GNSS réelle
+  // Configuration MDM Android Enterprise, ping API backend, callback OAuth2 PKCE & écoute GNSS réelle
   useEffect(() => {
-    apiClient.health().then(() => setBackendReachable(true)).catch(() => setBackendReachable(false));
+    if (typeof window !== 'undefined') {
+      const params = new URLSearchParams(window.location.search);
+      const st = sessionStorage.getItem('rgcs_pkce_state');
+      if (params.get('code') && st && params.get('state') === st) {
+        setActiveRole('arcgis_copil');
+        setAdminTab('arcgis');
+      }
+    }
+    getMdmManagedConfig().then(async (cfg) => {
+      if (cfg) {
+        if (cfg.apiBaseUrl) setApiBaseUrl(cfg.apiBaseUrl);
+        setMdmAllowExport(cfg.allowExport);
+        if (cfg.maxRemoteDistanceM > 0) {
+          setWs((p) => ({ ...p, qualityConfig: { ...p.qualityConfig, maxRemoteDistanceM: cfg.maxRemoteDistanceM } }));
+        }
+        if (cfg.remoteWipe) {
+          await wipeAllLocalData();
+          setWs(createSeedWorkspace());
+          setSession(null);
+          showToast('Effacement local exécuté sur ordre MDM (app_restrictions).', 'error');
+        }
+      }
+      apiClient.health().then(() => setBackendReachable(true)).catch(() => setBackendReachable(false));
+    });
     let stop: (() => void) | null = null;
     watchRealGnss(
       (reading) => setLiveGps(reading),
       () => { /* repli silencieux vers saisie manuelle */ }
     ).then((fn) => { stop = fn; });
     return () => { stop?.(); };
-  }, []);
+  }, [showToast]);
 
   // Vérification MDM remote wipe & téléchargement filtre de Bloom à la connexion JWT
   useEffect(() => {
-    if (!session.token) return;
-    apiClient.fetchBloomFilter(session.token)
+    if (!activeSession.token) return;
+    apiClient.fetchBloomFilter(activeSession.token)
       .then((b) => setBloomFilter(SerialBloomFilter.deserialize(b)))
       .catch(() => {});
-    apiClient.getMdmStatus(session.token, deviceId)
+    apiClient.getMdmStatus(activeSession.token, deviceId)
       .then(async (st) => {
         if (st.wipeRequired) {
           await wipeAllLocalData();
-          await apiClient.ackMdmWipe(session.token!, deviceId).catch(() => {});
+          await apiClient.ackMdmWipe(activeSession.token!, deviceId).catch(() => {});
           setWs(createSeedWorkspace());
+          setSession(null);
           showToast(`Ordre d'effacement MDM exécuté : ${st.reason || 'sécurité'}.`, 'error');
         }
       })
       .catch(() => {});
-  }, [session.token, deviceId, showToast]);
+  }, [activeSession.token, deviceId, showToast]);
 
   useEffect(() => { setLayoutTick((t) => t + 1); }, [activeRole, panelOpen, selectedEntityId, captureForm, showHseModal, showOfflineModal]);
 
@@ -278,11 +342,11 @@ export default function App() {
     setWs((prev) => ({
       ...prev,
       auditLogs: [
-        { id: `AUD-${Date.now()}-${Math.floor(Math.random() * 999)}`, timestamp: new Date().toISOString(), actor: session.username, role: session.role, action, targetType, targetId, summary, deviceId },
+        { id: `AUD-${Date.now()}-${Math.floor(Math.random() * 999)}`, timestamp: new Date().toISOString(), actor: activeSession.username, role: activeSession.role, action, targetType, targetId, summary, deviceId },
         ...prev.auditLogs.slice(0, 499),
       ],
     }));
-  }, [session.username, session.role, deviceId]);
+  }, [activeSession.username, activeSession.role, deviceId]);
 
   const enqueueSync = useCallback((type: SyncQueueItem['type'], target: string, summary: string) => {
     setWs((prev) => ({
@@ -295,33 +359,167 @@ export default function App() {
     setFlyTarget({ lat, lon, zoom, ts: Date.now() });
   }, []);
 
-  // Synchronisation réelle vers backend API (ou simulation locale hors-ligne)
+  // Récupération (Pull) depuis le serveur backend avec fusion non destructive (préserve dirtyIds locaux)
+  const handlePullServer = useCallback(async (overrideToken?: string, silentIfEmpty = false) => {
+    const tok = overrideToken || activeSession.token;
+    if (!tok) {
+      if (!silentIfEmpty) showToast('Connectez-vous au backend JWT pour récupérer les données serveur.', 'info');
+      return;
+    }
+    setIsSyncing(true);
+    try {
+      const remote = await apiClient.pullWorkspace(tok) as {
+        entities?: NetworkEntity[];
+        photos?: FieldPhoto[];
+        anomalies?: AnomalyRecord[];
+        reserves?: WorkspaceState['reserves'];
+        risks?: WorkspaceState['risks'];
+        n1Validations?: WorkspaceState['n1Validations'];
+        receptions?: WorkspaceState['receptions'];
+        qualityConfig?: WorkspaceState['qualityConfig'] | null;
+        serverTime?: string;
+      };
+      const remoteEntities = Array.isArray(remote.entities) ? remote.entities : [];
+      if (silentIfEmpty && remoteEntities.length === 0) return;
+
+      let mergedCount = 0;
+      setWs((prev) => {
+        const dirtySet = new Set(prev.dirtyIds || []);
+        const deletedSet = new Set(prev.deletedIds || []);
+        const map = new Map(prev.entities.map((e) => [e.id, e]));
+        for (const re of remoteEntities) {
+          if (deletedSet.has(re.id)) continue;
+          const local = map.get(re.id);
+          if (!local || (!dirtySet.has(re.id) && (re.version || 0) >= (local.version || 0))) {
+            map.set(re.id, re);
+            mergedCount += 1;
+          }
+        }
+        const nextPhotos = { ...prev.photos };
+        for (const rp of Array.isArray(remote.photos) ? remote.photos : []) {
+          const cur = nextPhotos[rp.id];
+          nextPhotos[rp.id] = cur ? { ...rp, ...cur, remoteUrl: `/api/photos/${encodeURIComponent(rp.id)}` } : { ...rp, remoteUrl: `/api/photos/${encodeURIComponent(rp.id)}` };
+        }
+        return {
+          ...prev,
+          entities: Array.from(map.values()),
+          photos: nextPhotos,
+          anomalies: Array.isArray(remote.anomalies) && remote.anomalies.length ? remote.anomalies : prev.anomalies,
+          reserves: Array.isArray(remote.reserves) && remote.reserves.length ? remote.reserves : prev.reserves,
+          risks: Array.isArray(remote.risks) && remote.risks.length ? remote.risks : prev.risks,
+          n1Validations: { ...prev.n1Validations, ...(remote.n1Validations || {}) },
+          receptions: { ...prev.receptions, ...(remote.receptions || {}) },
+          qualityConfig: remote.qualityConfig || prev.qualityConfig,
+          lastSyncAt: remote.serverTime || prev.lastSyncAt,
+        };
+      });
+      showToast(`Pull serveur OK : ${mergedCount} objet(s) fusionné(s).`, 'success');
+    } catch (e) {
+      if (!silentIfEmpty) showToast(`Erreur pull serveur : ${(e as Error).message}`, 'error');
+    } finally {
+      setIsSyncing(false);
+    }
+  }, [activeSession.token, showToast]);
+
+  // Synchronisation bidirectionnelle réelle (upload photos binaires + delta entities + deleteIds + conflits + Bloom)
   const handleSyncNow = async () => {
     if (!isOnline) {
       showToast('Mode hors-ligne actif : les modifications restent dans la file sécurisée.', 'info');
       return;
     }
-    if (!session.token) {
+    if (!activeSession.token) {
       showToast('Connectez-vous au backend JWT (bouton compte) pour synchroniser vers le serveur.', 'info');
       return;
     }
+    const tok = activeSession.token;
     setIsSyncing(true);
     try {
-      const res = await apiClient.pushSync(session.token, {
-        entities: ws.entities,
-        deleteIds: deletedIdsQueue,
+      // 1. Upload des photos binaires non encore synchronisées (remoteUrl absent)
+      let uploadedPhotos = 0;
+      const uploadedMap: Record<string, string> = {};
+      for (const ph of Object.values(ws.photos)) {
+        if (ph.remoteUrl) continue;
+        let b64 = '';
+        if (ph.blobStored) {
+          const blob = await getPhotoBlob(ph.id).catch(() => null);
+          if (blob) b64 = await blobToBase64(blob);
+        }
+        if (!b64 && ph.dataUrl) {
+          b64 = dataUrlToBase64(ph.dataUrl);
+        }
+        if (!b64) continue;
+        try {
+          const up = await apiClient.uploadPhoto(tok, {
+            id: ph.id,
+            fileName: ph.fileName,
+            mimeType: ph.mimeType || 'image/jpeg',
+            dataBase64: b64,
+            capturedAt: ph.capturedAt,
+            lat: ph.lat,
+            lon: ph.lon,
+          });
+          uploadedMap[ph.id] = up.remoteUrl;
+          uploadedPhotos += 1;
+        } catch {
+          // Photo conservée localement pour la prochaine tentative
+        }
+      }
+
+      // 2. Push delta (ou complet lors de la toute première synchro)
+      const dirtySet = new Set(ws.dirtyIds || []);
+      const pendingDeletes = ws.deletedIds || [];
+      const entitiesToPush = !ws.lastSyncAt
+        ? ws.entities
+        : ws.entities.filter((e) => dirtySet.has(e.id));
+
+      const res = await apiClient.pushSync(tok, {
+        entities: entitiesToPush,
+        deleteIds: pendingDeletes,
         anomalies: ws.anomalies,
         reserves: ws.reserves,
         risks: ws.risks,
         receptions: ws.receptions,
         n1Validations: ws.n1Validations,
+        qualityConfig: ws.qualityConfig,
         deviceId,
       });
-      setDeletedIdsQueue([]);
-      setWs((prev) => ({ ...prev, syncQueue: [], lastSyncAt: res.serverTime }));
-      const bf = await apiClient.fetchBloomFilter(session.token).catch(() => null);
+
+      const rejectedIds = new Set((res.rejected || []).map((r) => r.id));
+      const conflictIds = new Set((res.conflicts || []).map((c) => c.id));
+      const failedIds = new Set([...rejectedIds, ...conflictIds]);
+
+      setWs((prev) => {
+        const nextPhotos = { ...prev.photos };
+        for (const [pid, url] of Object.entries(uploadedMap)) {
+          if (nextPhotos[pid]) nextPhotos[pid] = { ...nextPhotos[pid], remoteUrl: url };
+        }
+        return {
+          ...prev,
+          photos: nextPhotos,
+          deletedIds: [],
+          dirtyIds: Array.from(rejectedIds),
+          syncQueue: prev.syncQueue
+            .filter((item) => failedIds.has(item.target))
+            .map((item) => ({ ...item, status: 'FAILED' as const })),
+          lastSyncAt: res.serverTime,
+        };
+      });
+
+      if (res.conflicts.length > 0 || res.rejected.length > 0) {
+        setSyncIssues({ conflicts: res.conflicts, rejected: res.rejected });
+      } else {
+        setSyncIssues(null);
+      }
+
+      // 3. Rafraîchissement du filtre de Bloom inter-équipes
+      const bf = await apiClient.fetchBloomFilter(tok).catch(() => null);
       if (bf) setBloomFilter(SerialBloomFilter.deserialize(bf));
-      showToast(`Synchro OK : ${res.accepted} objet(s), ${res.conflicts.length} conflit(s) série.`, 'success');
+
+      const hasIssues = res.conflicts.length > 0 || res.rejected.length > 0;
+      showToast(
+        `Synchro : ${res.accepted} objet(s), ${uploadedPhotos} photo(s), ${res.deleted} suppr.${hasIssues ? ` · ${res.conflicts.length} conflit(s), ${res.rejected.length} rejet(s)` : ''}.`,
+        hasIssues ? 'error' : 'success'
+      );
     } catch (e) {
       showToast(`Erreur synchro : ${(e as Error).message}`, 'error');
     } finally {
@@ -442,7 +640,7 @@ export default function App() {
           label: `Branchement ${brcId}`, delegation: captureForm.delegation, sd: p.sd, parentId: p.id,
           attachmentStatus: captureForm.attachmentStatus, lat: (p.lat + captureForm.lat) / 2, lon: (p.lon + captureForm.lon) / 2,
           coords: [[p.lat, p.lon], [captureForm.lat, captureForm.lon]], precisionGps: gnssMeta.precisionM, gnssMeta,
-          photoId: null, createdAt: now, createdBy: session.username, updatedAt: now, updatedBy: session.username,
+          photoId: null, createdAt: now, createdBy: activeSession.username, updatedAt: now, updatedBy: activeSession.username,
           deviceId, reviewStatus: 'NON_REVU', version: 1,
           attrs: { section: captureForm.attrs.phase === 'Triphasé' ? '4x16' : '2x16', modePose: 'aérien', etatConstate: 'Bon' },
         });
@@ -450,8 +648,8 @@ export default function App() {
           id: pdlId, globalId: generateGlobalId(), code: pdlId, type: 'PDL',
           label: `PDL ${pdlId}`, delegation: captureForm.delegation, sd: p.sd, parentId: brcId,
           attachmentStatus: captureForm.attachmentStatus, lat: captureForm.lat, lon: captureForm.lon,
-          precisionGps: gnssMeta.precisionM, gnssMeta, photoId: null, createdAt: now, createdBy: session.username,
-          updatedAt: now, updatedBy: session.username, deviceId, reviewStatus: 'NON_REVU', version: 1,
+          precisionGps: gnssMeta.precisionM, gnssMeta, photoId: null, createdAt: now, createdBy: activeSession.username,
+          updatedAt: now, updatedBy: activeSession.username, deviceId, reviewStatus: 'NON_REVU', version: 1,
           attrs: { usage: 'Domestique', etatConstate: 'Bon' },
         });
         actualParentId = pdlId;
@@ -487,9 +685,9 @@ export default function App() {
       gnssMeta,
       photoId,
       createdAt: now,
-      createdBy: session.username,
+      createdBy: activeSession.username,
       updatedAt: now,
-      updatedBy: session.username,
+      updatedBy: activeSession.username,
       deviceId,
       reviewStatus: 'NON_REVU',
       version: 1,
@@ -504,6 +702,7 @@ export default function App() {
       ...prev,
       entities: [...prev.entities, ...newEntities],
       photos: { ...prev.photos, ...newPhotos },
+      dirtyIds: Array.from(new Set([...(prev.dirtyIds || []), ...newEntities.map((x) => x.id)])),
     }));
     enqueueSync('CREATE', created.id, `Création ${created.type} ${created.code}`);
     appendAuditLocal('CREATE', created.type, created.id, `Création ${created.label} (${created.attachmentStatus}).`);
@@ -527,15 +726,20 @@ export default function App() {
     }
   };
 
-  const handleSplitTroncon = (tronconId: string) => {
+  const handleSplitTroncon = (tronconId: string, splitLat?: number, splitLon?: number) => {
     const t = indexes.entityMap.get(tronconId);
     if (!t || !t.coords || t.coords.length < 2) return;
-    const midLat = (t.coords[0][0] + t.coords[t.coords.length - 1][0]) / 2;
-    const midLon = (t.coords[0][1] + t.coords[t.coords.length - 1][1]) / 2;
-    const res = splitPolylineAtPoint(t.coords, midLat, midLon, 500);
-    if (!res) return;
+    const targetLat = splitLat ?? (t.coords[0][0] + t.coords[t.coords.length - 1][0]) / 2;
+    const targetLon = splitLon ?? (t.coords[0][1] + t.coords[t.coords.length - 1][1]) / 2;
+    const res = splitPolylineAtPoint(t.coords, targetLat, targetLon, splitLat !== undefined ? 150 : 500);
+    if (!res) {
+      showToast('Cliquez plus près du tronçon (≤ 150 m) pour effectuer la scission.', 'error');
+      return;
+    }
     const now = new Date().toISOString();
     const newId = generateEntityId('TRONCON_BT', t.delegation, existingIds);
+    const midA: [number, number] = [(res.first[0][0] + res.first[res.first.length - 1][0]) / 2, (res.first[0][1] + res.first[res.first.length - 1][1]) / 2];
+    const midB: [number, number] = [(res.second[0][0] + res.second[res.second.length - 1][0]) / 2, (res.second[0][1] + res.second[res.second.length - 1][1]) / 2];
     const second: NetworkEntity = {
       ...t,
       id: newId,
@@ -543,36 +747,60 @@ export default function App() {
       code: newId,
       label: `${t.label} (B)`,
       parentId: t.id,
-      lat: (res.second[0][0] + res.second[res.second.length - 1][0]) / 2,
-      lon: (res.second[0][1] + res.second[res.second.length - 1][1]) / 2,
+      lat: midB[0],
+      lon: midB[1],
       coords: res.second,
       createdAt: now,
-      createdBy: session.username,
+      createdBy: activeSession.username,
       updatedAt: now,
-      updatedBy: session.username,
+      updatedBy: activeSession.username,
       version: 1,
     };
+    const reparentedIds: string[] = [];
     setWs((prev) => ({
       ...prev,
       entities: [
-        ...prev.entities.map((e) => (e.id === t.id ? { ...e, label: `${t.label} (A)`, coords: res.first, updatedAt: now, updatedBy: session.username, version: e.version + 1 } : e)),
+        ...prev.entities.map((e) => {
+          if (e.id === t.id) {
+            return { ...e, label: `${t.label} (A)`, lat: midA[0], lon: midA[1], coords: res.first, updatedAt: now, updatedBy: activeSession.username, version: e.version + 1 };
+          }
+          if (e.parentId === t.id) {
+            const dA = Math.min(...res.first.map(([la, lo]) => haversineMeters(e.lat, e.lon, la, lo)));
+            const dB = Math.min(...res.second.map(([la, lo]) => haversineMeters(e.lat, e.lon, la, lo)));
+            if (dB < dA) {
+              reparentedIds.push(e.id);
+              return { ...e, parentId: newId, updatedAt: now, updatedBy: activeSession.username, version: e.version + 1 };
+            }
+          }
+          return e;
+        }),
         second,
       ],
+      dirtyIds: Array.from(new Set([...(prev.dirtyIds || []), t.id, newId, ...reparentedIds])),
     }));
-    appendAuditLocal('SPLIT_TRONCON', 'TRONCON_BT', t.id, `Scission topologique en ${t.code} (A) et ${second.code}.`);
+    enqueueSync('UPDATE', t.id, `Scission tronçon ${t.code} (A)`);
+    enqueueSync('CREATE', newId, `Nouveau segment ${newId} (B)`);
+    appendAuditLocal('SPLIT_TRONCON', 'TRONCON_BT', t.id, `Scission topologique en ${t.code} (A) et ${second.code} (${reparentedIds.length} enfant(s) réaffecté(s)).`);
     showToast(`Tronçon scindé en ${t.code} (A) et ${second.code}.`, 'success');
   };
 
   const handleConfirmDelete = () => {
     if (!confirmDeleteId) return;
     const { remaining, deletedIds } = deleteEntityCascade(confirmDeleteId, ws.entities);
-    setWs((prev) => ({ ...prev, entities: remaining }));
-    setDeletedIdsQueue((prev) => [...prev, ...deletedIds]);
+    setWs((prev) => {
+      const delSet = new Set(deletedIds);
+      return {
+        ...prev,
+        entities: remaining,
+        deletedIds: Array.from(new Set([...(prev.deletedIds || []), ...deletedIds])),
+        dirtyIds: (prev.dirtyIds || []).filter((id) => !delSet.has(id)),
+      };
+    });
     enqueueSync('DELETE', confirmDeleteId, `Suppression en cascade (${deletedIds.length} objets)`);
     appendAuditLocal('DELETE_CASCADE', 'ENTITY', confirmDeleteId, `Suppression en cascade : ${deletedIds.length} objet(s) retiré(s).`);
     setConfirmDeleteId(null);
     setSelectedEntityId(null);
-    showToast(`${deletedIds.length} objet(s) supprimé(s) sans orphelin.`, 'info');
+    showToast(`${deletedIds.length} objet(s) supprimé(s) sans orphelin (file persistée).`, 'info');
   };
 
   const postes = useMemo(() => ws.entities.filter((e) => e.type === 'POSTE_HTA_BT'), [ws.entities]);
@@ -594,18 +822,62 @@ export default function App() {
   );
   const selectedEntity = selectedEntityId ? indexes.entityMap.get(selectedEntityId) || null : null;
 
+  const captureSerial = captureForm?.type === 'COMPTEUR' ? String(captureForm.attrs.numeroSerie || '').trim().toUpperCase() : '';
+  const bloomHit = Boolean(captureSerial.length >= 4 && !existingSerials.has(captureSerial) && bloomFilter?.mightContain(captureSerial));
+
+  // Vérification exacte côté serveur lorsque le filtre de Bloom signale un doublon probable en ligne
+  useEffect(() => {
+    setServerSerialCheck(null);
+    if (!bloomHit || !isOnline || !activeSession.token || !captureForm) return undefined;
+    let cancelled = false;
+    const t = window.setTimeout(() => {
+      apiClient.checkSerial(activeSession.token!, captureSerial, captureForm.id)
+        .then((r) => {
+          if (cancelled) return;
+          if (r.exists && r.conflict) {
+            setServerSerialCheck(`Doublon CONFIRMÉ serveur : ${captureSerial} existe déjà (${r.conflict.entity_id}, ${r.conflict.delegation}).`);
+          } else {
+            setServerSerialCheck(`Vérification serveur OK : faux positif Bloom écarté, ${captureSerial} est disponible.`);
+          }
+        })
+        .catch(() => {});
+    }, 300);
+    return () => { cancelled = true; window.clearTimeout(t); };
+  }, [bloomHit, captureSerial, isOnline, activeSession.token, captureForm?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+
   const bloomWarning = useMemo(() => {
-    if (!captureForm || captureForm.type !== 'COMPTEUR') return null;
-    const s = String(captureForm.attrs.numeroSerie || '').trim().toUpperCase();
-    if (s.length < 4) return null;
-    if (existingSerials.has(s)) return `Doublon détecté localement : ${s} existe déjà.`;
-    if (bloomFilter?.mightContain(s)) return `Alerte inter-équipes (filtre de Bloom) : ${s} probablement déjà saisi par une autre tablette.`;
+    if (captureSerial.length < 4) return null;
+    if (existingSerials.has(captureSerial)) return `Doublon détecté localement : ${captureSerial} existe déjà.`;
+    if (serverSerialCheck) return serverSerialCheck;
+    if (bloomHit) return `Alerte inter-équipes (filtre de Bloom) : ${captureSerial} probablement déjà saisi par une autre tablette.`;
     return null;
-  }, [captureForm, existingSerials, bloomFilter]);
+  }, [captureSerial, existingSerials, bloomHit, serverSerialCheck]);
+
+  // Moyennage GPS pondéré sur 5 mesures (averageCoordinates)
+  const handleAverageGps = async () => {
+    if (!liveGpsRef.current) {
+      showToast('Aucun capteur GPS actif. Activez la géolocalisation ou injectez une trame NMEA.', 'info');
+      return;
+    }
+    const samples: { lat: number; lon: number; precisionM?: number }[] = [];
+    setGpsAvgCount(0);
+    for (let i = 0; i < 5; i += 1) {
+      const cur = liveGpsRef.current;
+      if (cur) samples.push({ lat: cur.lat, lon: cur.lon, precisionM: cur.precisionM });
+      setGpsAvgCount(i + 1);
+      if (i < 4) await new Promise((r) => window.setTimeout(r, 500));
+    }
+    setGpsAvgCount(null);
+    const avg = averageCoordinates(samples);
+    if (!avg) return;
+    setCaptureForm((f) => (f ? { ...f, lat: Number(avg.lat.toFixed(7)), lon: Number(avg.lon.toFixed(7)) } : null));
+    setGnssFallbackM(Number(avg.precisionM.toFixed(2)));
+    showToast(`Moyennage GPS (5 pts) : ±${avg.precisionM.toFixed(2)} m.`, 'success');
+  };
 
   const hseAllChecked = HSE_EPI_ITEMS.every((i) => ws.hse.checked[i.id]);
   const syncedPhotoIds = useMemo(() => Object.values(ws.photos).filter((p) => p.remoteUrl && p.blobStored).map((p) => p.id), [ws.photos]);
-  const allowedRoles = ROLES.filter((r) => r.allowedAuthRoles.includes(session.role));
+  const allowedRoles = ROLES.filter((r) => r.allowedAuthRoles.includes(activeSession.role));
 
   return (
     <div className={`h-screen w-screen flex flex-col overflow-hidden bg-slate-100 text-slate-900 ${sunlightMode ? 'sunlight-mode' : ''}`}>
@@ -647,14 +919,20 @@ export default function App() {
           <button type="button" onClick={() => setIsOnline((o) => !o)} className={`px-2 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1 ${isOnline ? 'bg-emerald-700 text-white' : 'bg-amber-600 text-white'}`} title="Simuler en ligne / hors-ligne">
             {isOnline ? <Wifi className="w-3.5 h-3.5" /> : <WifiOff className="w-3.5 h-3.5" />}
           </button>
+          {activeSession.token && (
+            <button type="button" onClick={() => handlePullServer()} disabled={isSyncing} className="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-bold flex items-center gap-1" title="Récupérer les dernières données du serveur (Pull)">
+              <DownloadCloud className="w-3.5 h-3.5 text-emerald-400" />
+              <span className="hidden lg:inline">Pull</span>
+            </button>
+          )}
           <button type="button" onClick={handleSyncNow} disabled={isSyncing} className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-bold flex items-center gap-1">
             <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
             <span className="hidden md:inline">Sync</span>
             {ws.syncQueue.length > 0 && <span className="px-1.5 py-0.5 rounded-full bg-amber-500 text-black text-[10px] font-extrabold">{ws.syncQueue.length}</span>}
           </button>
-          <button type="button" onClick={() => setShowAuthModal(true)} className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-xs font-bold flex items-center gap-1.5" title={AUTH_ROLE_LABELS[session.role]}>
-            <UserCheck className={`w-3.5 h-3.5 ${session.mode === 'BACKEND' ? 'text-emerald-400' : 'text-amber-300'}`} />
-            <span className="max-w-[96px] truncate hidden lg:inline">{session.username}</span>
+          <button type="button" onClick={() => setShowAuthModal(true)} className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-xs font-bold flex items-center gap-1.5" title={AUTH_ROLE_LABELS[activeSession.role]}>
+            <UserCheck className={`w-3.5 h-3.5 ${activeSession.mode === 'BACKEND' ? 'text-emerald-400' : 'text-amber-300'}`} />
+            <span className="max-w-[96px] truncate hidden lg:inline">{activeSession.username}</span>
           </button>
         </div>
       </header>
@@ -677,13 +955,38 @@ export default function App() {
         <div className="flex items-center gap-3 text-[10px]">
           <span className="flex items-center gap-1"><Database className="w-3 h-3" /> {storageEngine} · {formatBytes(storageBytes)}</span>
           <span className={backendReachable ? 'text-emerald-400 font-bold' : 'text-amber-300'}>
-            API : {backendReachable ? (session.mode === 'BACKEND' ? 'JWT connecté' : 'En ligne') : 'Hors-ligne'}
+            API : {backendReachable ? (activeSession.mode === 'BACKEND' ? 'JWT connecté' : 'En ligne') : 'Hors-ligne'}
           </span>
           <button type="button" onClick={() => { setWs(createSeedWorkspace()); showToast('Jeu de données démo réinitialisé.', 'info'); }} className="hover:text-white flex items-center gap-1" title="Réinitialiser la démo">
             <RotateCcw className="w-3 h-3" /> Reset
           </button>
         </div>
       </div>
+
+      {/* --- BANDEAU CONFLITS / REJETS DE SYNCHRONISATION --- */}
+      {syncIssues && (syncIssues.conflicts.length > 0 || syncIssues.rejected.length > 0) && (
+        <div className="bg-red-50 border-b border-red-300 px-3 py-2 text-[11px] text-red-900 flex items-start justify-between gap-3 shrink-0">
+          <div className="space-y-1 max-h-24 overflow-y-auto">
+            <div className="font-extrabold flex items-center gap-1.5">
+              <AlertOctagon className="w-3.5 h-3.5 text-red-600" />
+              Synchronisation incomplète : {syncIssues.conflicts.length} conflit(s) de numéro de série, {syncIssues.rejected.length} rejet(s) serveur
+            </div>
+            {syncIssues.conflicts.map((c) => (
+              <div key={`${c.id}-${c.serial}`} className="flex items-center gap-2">
+                <button type="button" onClick={() => { setSelectedEntityId(c.id); const e = indexes.entityMap.get(c.id); if (e) flyTo(e.lat, e.lon, 18); }} className="font-mono underline font-bold">{c.id}</button>
+                <span>Série <strong className="font-mono">{c.serial}</strong> déjà présente sur {c.existingEntityId} ({c.delegation})</span>
+              </div>
+            ))}
+            {syncIssues.rejected.map((r) => (
+              <div key={r.id} className="flex items-center gap-2">
+                <button type="button" onClick={() => { setSelectedEntityId(r.id); const e = indexes.entityMap.get(r.id); if (e) flyTo(e.lat, e.lon, 18); }} className="font-mono underline font-bold">{r.id}</button>
+                <span>{r.reason}</span>
+              </div>
+            ))}
+          </div>
+          <button type="button" onClick={() => setSyncIssues(null)} className="px-2 py-0.5 rounded bg-red-200 hover:bg-red-300 font-bold shrink-0">Fermer</button>
+        </div>
+      )}
 
       {/* --- CORPS PRINCIPAL --- */}
       {activeRole === 'arcgis_copil' ? (
@@ -699,7 +1002,7 @@ export default function App() {
           {adminTab === 'copil' ? (
             <CopilDashboard
               workspace={ws}
-              actor={session.username}
+              actor={activeSession.username}
               onResolveReserve={(id) => setWs((p) => ({ ...p, reserves: p.reserves.map((r) => (r.id === id ? { ...r, statut: 'Levée', resolvedAt: new Date().toISOString() } : r)) }))}
               onAddRisk={(risk) => setWs((p) => ({ ...p, risks: [risk, ...p.risks] }))}
               onToggleRiskStatus={(id) => setWs((p) => ({ ...p, risks: p.risks.map((r) => (r.id === id ? { ...r, statut: r.statut === 'Ouvert' ? 'Surveillé' : r.statut === 'Surveillé' ? 'Maîtrisé' : 'Ouvert' } : r)) }))}
@@ -708,13 +1011,25 @@ export default function App() {
           ) : (
             <ArcGisConnector
               workspace={ws}
-              session={session}
+              session={activeSession}
+              mdmAllowExport={mdmAllowExport}
               onImportEntities={(newPostes) => {
                 setWs((p) => {
                   const ids = new Set(p.entities.map((e) => e.id));
                   const fresh = newPostes.filter((x) => !ids.has(x.id));
-                  return { ...p, entities: [...p.entities, ...fresh] };
+                  return {
+                    ...p,
+                    entities: [...p.entities, ...fresh],
+                    dirtyIds: Array.from(new Set([...(p.dirtyIds || []), ...fresh.map((x) => x.id)])),
+                  };
                 });
+              }}
+              onUpdateEntitiesMeta={(updates) => {
+                const map = new Map(updates.map((u) => [u.id, u]));
+                setWs((p) => ({
+                  ...p,
+                  entities: p.entities.map((e) => (map.has(e.id) ? { ...e, objectId: map.get(e.id)!.objectId ?? e.objectId } : e)),
+                }));
               }}
               onAddLog={(entry) => setWs((p) => ({ ...p, arcgisLogs: [{ id: `LOG-${Date.now()}`, timestamp: new Date().toISOString(), ...entry }, ...p.arcgisLogs] }))}
               onMergeLayerSchema={(layerId, schemaJson) => {
@@ -801,11 +1116,16 @@ export default function App() {
                                 label: newDepartDraft.label || `Départ ${id}`, delegation: selectedPoste.delegation, sd: selectedPoste.sd,
                                 parentId: tbt?.id || selectedPoste.id, attachmentStatus: 'CONFIRME',
                                 lat: selectedPoste.lat, lon: selectedPoste.lon, precisionGps: gnssFallbackM,
-                                photoId: null, createdAt: now, createdBy: session.username, updatedAt: now, updatedBy: session.username,
+                                photoId: null, createdAt: now, createdBy: activeSession.username, updatedAt: now, updatedBy: activeSession.username,
                                 reviewStatus: 'NON_REVU', version: 1,
                                 attrs: { quartier: newDepartDraft.quartier, methodeIdentification: newDepartDraft.methode, numeroEtiquette: newDepartDraft.etiquette, statut: 'Prêt pour relevé terrain', modePose: newDepartDraft.modePose, color: DEPART_COLORS[ws.entities.length % DEPART_COLORS.length], etatConstate: 'Bon' },
                               };
-                              setWs((p) => ({ ...p, entities: [...p.entities, dep] }));
+                              setWs((p) => ({
+                                ...p,
+                                entities: [...p.entities, dep],
+                                dirtyIds: Array.from(new Set([...(p.dirtyIds || []), dep.id])),
+                              }));
+                              enqueueSync('CREATE', dep.id, `Création départ ${id}`);
                               setNewDepartOpen(false);
                               showToast(`Départ ${id} créé.`, 'success');
                             }}
@@ -874,12 +1194,20 @@ export default function App() {
                   receptions={ws.receptions}
                   qualityConfig={ws.qualityConfig}
                   projectPhase={ws.projectPhase}
-                  session={session}
+                  session={activeSession}
                   onValidateN1={async (posteId, delegation, validated, supervisor, comment, blockingCount) => {
                     const v = { posteId, delegation, validated, validatedAt: validated ? new Date().toISOString() : null, supervisor, comment, blockingCount };
                     setWs((p) => ({ ...p, n1Validations: { ...p.n1Validations, [posteId]: v } }));
                     appendAuditLocal(validated ? 'N1_VALIDATE' : 'N1_REVOKE', 'POSTE_HTA_BT', posteId, `N1 ${validated ? 'validé' : 'rouvert'} sur ${posteId}.`);
-                    if (session.token) apiClient.validateN1(session.token, v).catch(() => {});
+                    if (activeSession.token) {
+                      try {
+                        await apiClient.validateN1(activeSession.token, v);
+                      } catch {
+                        enqueueSync('N1', posteId, `Validation N1 ${posteId} (en attente)`);
+                        showToast(`Poste ${posteId} mis à jour localement (synchro serveur en attente).`, 'info');
+                        return;
+                      }
+                    }
                     showToast(`Poste ${posteId} ${validated ? 'validé N1' : 'rouvert'}.`, 'success');
                   }}
                   onUpdateReception={async (posteId, actionName, next, reserveMotif) => {
@@ -887,11 +1215,19 @@ export default function App() {
                       ...p,
                       receptions: { ...p.receptions, [posteId]: next },
                       reserves: reserveMotif
-                        ? [{ id: `RES-${Date.now()}`, delegation: next.delegation, posteId, lot: posteId, niveau: 'N3 (DSI SIG)', motif: reserveMotif, joursOuvresEcoules: 0, slaJoursOuvres: 10, statut: 'Ouverte', responsable: session.fullName }, ...p.reserves]
+                        ? [{ id: `RES-${Date.now()}`, delegation: next.delegation, posteId, lot: posteId, niveau: 'N3 (DSI SIG)', motif: reserveMotif, joursOuvresEcoules: 0, slaJoursOuvres: 10, statut: 'Ouverte', responsable: activeSession.fullName }, ...p.reserves]
                         : p.reserves,
                     }));
                     appendAuditLocal(`RECEPTION_${actionName}`, 'POSTE_HTA_BT', posteId, `${posteId} → ${next.status}${next.controle100Pct ? ' (CONTRÔLE 100 %)' : ''}.`);
-                    if (session.token) apiClient.transitionReception(session.token, posteId, actionName, next).catch(() => {});
+                    if (activeSession.token) {
+                      try {
+                        await apiClient.transitionReception(activeSession.token, posteId, actionName, next);
+                      } catch {
+                        enqueueSync('RECEPTION', posteId, `Réception ${actionName} ${posteId} (en attente)`);
+                        showToast(`${posteId} → ${next.status} enregistré localement (synchro serveur en attente).`, 'info');
+                        return;
+                      }
+                    }
                     showToast(`${posteId} → ${next.status}${next.controle100Pct ? ' · Contrôle 100 % déclenché !' : ''}`, next.controle100Pct ? 'error' : 'success');
                   }}
                   onReviewEntity={(entityId, status: DailyReviewStatus, comment?: string, rejectPhoto?: boolean) => {
@@ -900,15 +1236,22 @@ export default function App() {
                       ...p,
                       entities: p.entities.map((e) =>
                         e.id === entityId
-                          ? { ...e, reviewStatus: status, reviewedAt: now, reviewedBy: session.username, reviewComment: comment, photoRejected: Boolean(rejectPhoto), photoRejectReason: rejectPhoto ? comment : undefined }
+                          ? { ...e, reviewStatus: status, reviewedAt: now, reviewedBy: activeSession.username, reviewComment: comment, photoRejected: Boolean(rejectPhoto), photoRejectReason: rejectPhoto ? comment : undefined }
                           : e
                       ),
+                      dirtyIds: Array.from(new Set([...(p.dirtyIds || []), entityId])),
                     }));
+                    enqueueSync('UPDATE', entityId, `Revue quotidienne N1 (${status})`);
                   }}
                   onFocusEntity={(ent) => { setSelectedEntityId(ent.id); flyTo(ent.lat, ent.lon, 18); }}
                   onUpdateQualityConfig={(cfg) => {
                     setWs((p) => ({ ...p, qualityConfig: cfg }));
-                    if (session.token) apiClient.updateQualityConfig(session.token, cfg).catch(() => {});
+                    if (activeSession.token) {
+                      apiClient.updateQualityConfig(activeSession.token, cfg).catch(() => {
+                        enqueueSync('UPDATE', 'Q01-Q08', 'Config qualité Q01–Q08 (en attente)');
+                        showToast('Configuration qualité enregistrée localement (synchro serveur en attente).', 'info');
+                      });
+                    }
                   }}
                   onChangePhase={(phase) => setWs((p) => ({ ...p, projectPhase: phase }))}
                   onToast={showToast}
@@ -944,6 +1287,7 @@ export default function App() {
               layoutTick={layoutTick}
               errorEntityIds={errorEntityIds}
               liveGps={liveGps}
+              pmtilesUrl={ws.activePmtilesUrl || null}
             />
           </div>
 
@@ -971,7 +1315,12 @@ export default function App() {
                     value={selectedEntity.attachmentStatus}
                     onChange={(e) => {
                       const st = e.target.value as AttachmentStatus;
-                      setWs((p) => ({ ...p, entities: p.entities.map((x) => (x.id === selectedEntity.id ? { ...x, attachmentStatus: st, updatedAt: new Date().toISOString(), updatedBy: session.username, version: x.version + 1 } : x)) }));
+                      setWs((p) => ({
+                        ...p,
+                        entities: p.entities.map((x) => (x.id === selectedEntity.id ? { ...x, attachmentStatus: st, updatedAt: new Date().toISOString(), updatedBy: activeSession.username, version: x.version + 1 } : x)),
+                        dirtyIds: Array.from(new Set([...(p.dirtyIds || []), selectedEntity.id])),
+                      }));
+                      enqueueSync('UPDATE', selectedEntity.id, `Statut rattachement ${st}`);
                     }}
                     className={`w-full px-2.5 py-1.5 rounded-lg border font-bold ${selectedEntity.attachmentStatus === 'A_CONFIRMER' ? 'bg-amber-50 border-amber-400 text-amber-900' : 'bg-white border-slate-300'}`}
                   >
@@ -988,7 +1337,11 @@ export default function App() {
                       showToast('Numéro de téléphone détecté et refusé (§6.4 CDP).', 'error');
                       return;
                     }
-                    setWs((p) => ({ ...p, entities: p.entities.map((x) => (x.id === selectedEntity.id ? { ...x, attrs: nextAttrs, updatedAt: new Date().toISOString(), updatedBy: session.username, version: x.version + 1 } : x)) }));
+                    setWs((p) => ({
+                      ...p,
+                      entities: p.entities.map((x) => (x.id === selectedEntity.id ? { ...x, attrs: nextAttrs, updatedAt: new Date().toISOString(), updatedBy: activeSession.username, version: x.version + 1 } : x)),
+                      dirtyIds: Array.from(new Set([...(p.dirtyIds || []), selectedEntity.id])),
+                    }));
                     enqueueSync('UPDATE', selectedEntity.id, `Màj ${selectedEntity.code}`);
                   }}
                 />
@@ -1000,16 +1353,23 @@ export default function App() {
                   title={selectedEntity.label}
                   lat={selectedEntity.lat}
                   lon={selectedEntity.lon}
-                  actor={session.username}
+                  actor={activeSession.username}
+                  authToken={activeSession.token}
                   onChange={(ph) => {
                     if (ph) {
                       setWs((p) => ({
                         ...p,
                         photos: { ...p.photos, [ph.id]: ph },
                         entities: p.entities.map((x) => (x.id === selectedEntity.id ? { ...x, photoId: ph.id, photoRejected: false, photoRejectReason: undefined } : x)),
+                        dirtyIds: Array.from(new Set([...(p.dirtyIds || []), selectedEntity.id])),
                       }));
+                      enqueueSync('PHOTO', ph.id, `Photo ${selectedEntity.code}`);
                     } else {
-                      setWs((p) => ({ ...p, entities: p.entities.map((x) => (x.id === selectedEntity.id ? { ...x, photoId: null } : x)) }));
+                      setWs((p) => ({
+                        ...p,
+                        entities: p.entities.map((x) => (x.id === selectedEntity.id ? { ...x, photoId: null } : x)),
+                        dirtyIds: Array.from(new Set([...(p.dirtyIds || []), selectedEntity.id])),
+                      }));
                     }
                   }}
                 />
@@ -1065,6 +1425,19 @@ export default function App() {
                 </div>
               )}
 
+              <div className="flex items-center justify-between gap-2 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 font-mono text-[11px]">
+                <span>{captureForm.lat.toFixed(6)}, {captureForm.lon.toFixed(6)}</span>
+                <button
+                  type="button"
+                  disabled={gpsAvgCount !== null}
+                  onClick={handleAverageGps}
+                  className="px-2 py-1 rounded bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-sans font-bold text-[10px] flex items-center gap-1"
+                >
+                  <Crosshair className="w-3 h-3" />
+                  {gpsAvgCount !== null ? `Moyennage ${gpsAvgCount}/5…` : 'Moyennage GPS (5 pts)'}
+                </button>
+              </div>
+
               <SmartFormRenderer
                 schema={smartForms[captureForm.type]}
                 attrs={captureForm.attrs}
@@ -1080,7 +1453,8 @@ export default function App() {
                 title={captureForm.label || captureForm.id}
                 lat={captureForm.lat}
                 lon={captureForm.lon}
-                actor={session.username}
+                actor={activeSession.username}
+                authToken={activeSession.token}
                 onChange={(photo) => setCaptureForm((f) => f && { ...f, photo })}
                 compact
               />
@@ -1174,7 +1548,7 @@ export default function App() {
                     id: `ANO-${Date.now()}`, entityId: anomalyTarget.id, entityCode: anomalyTarget.code,
                     delegation: anomalyTarget.delegation, circuit: anomalyDraft.circuit, motif: anomalyDraft.motif,
                     observation: anomalyDraft.observation, photoId: null, createdAt: new Date().toISOString(),
-                    createdBy: session.username, statut: 'Signalée',
+                    createdBy: activeSession.username, statut: 'Signalée',
                     escalationLevel: anomalyDraft.circuit === 'SECURITE' ? 4 : 2,
                     pointFocalNotifie: anomalyDraft.circuit === 'SECURITE',
                   };
@@ -1212,21 +1586,64 @@ export default function App() {
         </div>
       )}
 
+      {/* Écran de déverrouillage coffre chiffré AES-GCM 256 */}
+      {vaultLocked && (
+        <div className="fixed inset-0 z-50 bg-slate-950/90 flex items-center justify-center p-4">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setUnlockError('');
+              const res = await loadWorkspaceNormalized(unlockInput);
+              if (res.locked || !res.data) {
+                setUnlockError('Phrase secrète incorrecte : impossible de déchiffrer la base locale.');
+                return;
+              }
+              setEncryptionPassphrase(unlockInput);
+              setWs({ ...createSeedWorkspace(), ...res.data });
+              setStorageEngine(res.engine);
+              setVaultLocked(false);
+              setUnlockInput('');
+              setHydrated(true);
+            }}
+            className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-sm p-5 space-y-3"
+          >
+            <h2 className="font-extrabold text-sm flex items-center gap-2"><Lock className="w-4 h-4 text-emerald-600" /> Base locale chiffrée (AES-GCM 256)</h2>
+            <p className="text-xs text-slate-600">Saisissez votre phrase secrète pour déchiffrer les données terrain IndexedDB v2.</p>
+            <input type="password" required value={unlockInput} onChange={(e) => setUnlockInput(e.target.value)} placeholder="Phrase secrète" className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm" />
+            {unlockError && <div className="text-xs font-bold text-red-600">{unlockError}</div>}
+            <button type="submit" className="w-full py-2 rounded-lg bg-slate-900 text-white text-xs font-extrabold">Déverrouiller</button>
+          </form>
+        </div>
+      )}
+
       {/* Modales dédiées */}
       <AuthModal
-        open={showAuthModal}
+        open={showAuthModal || (!session && !vaultLocked)}
         session={session}
         deviceId={deviceId}
         backendReachable={backendReachable}
+        allowOfflineDemo={ALLOW_OFFLINE_DEMO}
         onAuthenticated={(next) => {
           setSession(next);
           try { localStorage.setItem('rgcs_session_v2', JSON.stringify(next)); } catch { /* ignore */ }
           setShowAuthModal(false);
           const firstAllowed = ROLES.find((r) => r.allowedAuthRoles.includes(next.role));
-          if (firstAllowed && !firstAllowed.allowedAuthRoles.includes(session.role)) setActiveRole(firstAllowed.id);
+          if (!ROLES.find((r) => r.id === activeRole)?.allowedAuthRoles.includes(next.role) && firstAllowed) {
+            setActiveRole(firstAllowed.id);
+          }
           showToast(`Connecté : ${next.username} (${next.mode === 'BACKEND' ? 'JWT' : 'local'}).`, 'success');
+          if (next.token) {
+            void handlePullServer(next.token, true);
+          }
         }}
-        onClose={() => setShowAuthModal(false)}
+        onLogout={async () => {
+          if (session?.token) await apiClient.logout(session.token).catch(() => {});
+          try { localStorage.removeItem('rgcs_session_v2'); } catch { /* ignore */ }
+          setSession(null);
+          setShowAuthModal(true);
+          showToast('Déconnecté et jeton JWT révoqué.', 'info');
+        }}
+        onClose={session ? () => setShowAuthModal(false) : undefined}
       />
 
       <BarcodeScannerModal
@@ -1244,16 +1661,36 @@ export default function App() {
       <OfflineTilesModal
         open={showOfflineModal}
         onClose={() => setShowOfflineModal(false)}
-        session={session}
+        session={activeSession}
         liveGps={liveGps}
         onInjectTestGps={(reading) => { setLiveGps(reading); setGnssFallbackM(reading.precisionM); showToast(`Fix NMEA actif : ±${reading.precisionM} m (${reading.satellites || 0} sats).`, 'success'); }}
         offlinePacks={ws.offlinePacks}
         onAddPack={(pack) => setWs((p) => ({ ...p, offlinePacks: [pack, ...p.offlinePacks] }))}
+        activePmtilesUrl={ws.activePmtilesUrl || null}
+        onSelectPmtilesUrl={(url) => setWs((p) => ({ ...p, activePmtilesUrl: url }))}
+        encryptionEnabled={Boolean(encryptionPassphrase)}
+        onSetEncryptionPassphrase={async (pass) => {
+          setEncryptionPassphrase(pass);
+          const { engine, bytes } = await saveWorkspaceNormalized(ws, pass || undefined);
+          setStorageEngine(engine);
+          setStorageBytes(bytes);
+        }}
         syncedPhotoIds={syncedPhotoIds}
-        onPurged={(n) => showToast(`${n} blob(s) photo synchronisé(s) purgé(s) du stockage local.`, 'success')}
+        onPurged={(n) => {
+          setWs((p) => {
+            const nextPhotos = { ...p.photos };
+            for (const pid of syncedPhotoIds) {
+              if (nextPhotos[pid]) nextPhotos[pid] = { ...nextPhotos[pid], blobStored: false, dataUrl: undefined };
+            }
+            return { ...p, photos: nextPhotos };
+          });
+          showToast(`${n} blob(s) photo synchronisé(s) purgé(s) du stockage local.`, 'success');
+        }}
         onRemoteWipe={async () => {
           await wipeAllLocalData();
+          setEncryptionPassphrase('');
           setWs(createSeedWorkspace());
+          if (!ALLOW_OFFLINE_DEMO) setSession(null);
           setShowOfflineModal(false);
           showToast('Effacement local complet exécuté (MDM).', 'info');
         }}

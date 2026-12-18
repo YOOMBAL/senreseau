@@ -27,7 +27,7 @@ beforeAll(async () => {
   process.env.RGCS_ALLOW_DEMO_USERS = 'true';
   process.env.RGCS_DEMO_PASSWORD = 'TestPassword2026!';
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rgcs-test-'));
-  api = createApiServer({ dataDir: tmpDir, dbPath: path.join(tmpDir, 'test.sqlite'), photosDir: path.join(tmpDir, 'photos') });
+  api = createApiServer({ dataDir: tmpDir, dbPath: path.join(tmpDir, 'test.sqlite'), photosDir: path.join(tmpDir, 'photos'), allowPrivateArcGisProxy: true });
   await new Promise<void>((r) => api.server.listen(0, '127.0.0.1', () => r()));
   const aAddr = api.server.address() as { port: number };
   apiBase = `http://127.0.0.1:${aAddr.port}`;

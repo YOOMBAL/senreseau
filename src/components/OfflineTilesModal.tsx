@@ -16,17 +16,25 @@ interface OfflineTilesModalProps {
   onInjectTestGps: (reading: LiveGpsReading) => void;
   offlinePacks: OfflineTilePack[];
   onAddPack: (pack: OfflineTilePack) => void;
+  activePmtilesUrl: string | null;
+  onSelectPmtilesUrl: (url: string | null) => void;
+  encryptionEnabled: boolean;
+  onSetEncryptionPassphrase: (passphrase: string) => Promise<void>;
   syncedPhotoIds: string[];
   onPurged: (count: number) => void;
   onRemoteWipe: () => void;
 }
 
 export function OfflineTilesModal({
-  open, onClose, session, liveGps, onInjectTestGps, offlinePacks, onAddPack, syncedPhotoIds, onPurged, onRemoteWipe,
+  open, onClose, session, liveGps, onInjectTestGps, offlinePacks, onAddPack,
+  activePmtilesUrl, onSelectPmtilesUrl, encryptionEnabled, onSetEncryptionPassphrase,
+  syncedPhotoIds, onPurged, onRemoteWipe,
 }: OfflineTilesModalProps) {
   const [cachedCount, setCachedCount] = useState(0);
   const [sdPath, setSdPath] = useState('');
   const [packDel, setPackDel] = useState<DelegationCode>('Dakar');
+  const [pmtilesInput, setPmtilesInput] = useState(activePmtilesUrl || '');
+  const [encInput, setEncInput] = useState('');
   const [nmeaInput, setNmeaInput] = useState(() => formatGnggaSentence(14.6842, -17.4508, 0.85, 16, 24.5));
   const [nmeaFix, setNmeaFix] = useState<NmeaFix | null>(null);
   const [busy, setBusy] = useState('');
@@ -42,17 +50,17 @@ export function OfflineTilesModal({
   if (!open) return null;
 
   const handleDownloadMbTiles = async () => {
+    if (!session?.token) {
+      setBusy('Connexion JWT requise pour générer et télécharger un conteneur .mbtiles depuis le serveur.');
+      return;
+    }
     const d = DELEGATIONS.find((x) => x.code === packDel)!;
     const bbox: [number, number, number, number] = [d.center[1] - 0.05, d.center[0] - 0.05, d.center[1] + 0.05, d.center[0] + 0.05];
     const name = `RGCS_${packDel}_Z12_16`;
-    setBusy('Génération du pack MBTiles…');
+    setBusy('Génération du conteneur MBTiles 1.3…');
     try {
-      let sizeBytes = 4096;
-      if (session?.token) {
-        const blob = await apiClient.downloadMbTiles(session.token, name, bbox, 12, 16);
-        sizeBytes = blob.size;
-        downloadBlob(`${name}.mbtiles`, blob);
-      }
+      const blob = await apiClient.downloadMbTiles(session.token, name, bbox, 12, 16);
+      downloadBlob(`${name}.mbtiles`, blob);
       onAddPack({
         id: `PK-${Date.now()}`,
         name,
@@ -60,12 +68,12 @@ export function OfflineTilesModal({
         bbox,
         minZoom: 12,
         maxZoom: 16,
-        tileCount: 256,
-        sizeBytes,
+        tileCount: 0,
+        sizeBytes: blob.size,
         format: 'MBTILES',
         createdAt: new Date().toISOString(),
       });
-      setBusy('Pack MBTiles prêt.');
+      setBusy('Conteneur MBTiles 1.3 téléchargé (squelette à alimenter en tuiles via pipeline local — voir FIN-10).');
     } catch (e) {
       setBusy(`Erreur : ${(e as Error).message}`);
     }
@@ -102,6 +110,45 @@ export function OfflineTilesModal({
                 Télécharger pack .mbtiles (Z12–16)
               </button>
             </div>
+            <div className="flex flex-wrap gap-2">
+              <input
+                type="url"
+                value={pmtilesInput}
+                onChange={(e) => setPmtilesInput(e.target.value)}
+                placeholder="URL archive PMTiles locale/MinIO (ex: https://.../dakar.pmtiles)"
+                className="flex-1 min-w-[220px] px-2.5 py-1.5 rounded-lg border border-slate-300 font-mono text-[11px]"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  const clean = pmtilesInput.trim() || null;
+                  onSelectPmtilesUrl(clean);
+                  if (clean) {
+                    const d = DELEGATIONS.find((x) => x.code === packDel)!;
+                    onAddPack({
+                      id: `PM-${Date.now()}`,
+                      name: clean.split('/').pop() || `PMTiles_${packDel}`,
+                      delegation: packDel,
+                      bbox: [d.center[1] - 0.05, d.center[0] - 0.05, d.center[1] + 0.05, d.center[0] + 0.05],
+                      minZoom: 10,
+                      maxZoom: 18,
+                      tileCount: 0,
+                      sizeBytes: 0,
+                      format: 'PMTILES',
+                      url: clean,
+                      createdAt: new Date().toISOString(),
+                    });
+                    setBusy('Archive PMTiles active (basculer le fond de carte sur « Hors-ligne »).');
+                  } else {
+                    setBusy('Archive PMTiles désactivée.');
+                  }
+                }}
+                className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold"
+              >
+                {activePmtilesUrl ? 'Mettre à jour PMTiles' : 'Activer PMTiles'}
+              </button>
+            </div>
+            {activePmtilesUrl && <div className="text-[10px] font-mono text-emerald-700 break-all">PMTiles actif : {activePmtilesUrl}</div>}
             <div className="text-[10px] font-mono text-slate-500 break-all">Répertoire microSD Android : {sdPath}</div>
             {busy && <div className="text-[11px] font-semibold text-blue-700">{busy}</div>}
             {offlinePacks.length > 0 && (
@@ -165,6 +212,31 @@ export function OfflineTilesModal({
           <div className="rounded-xl border border-slate-200 p-3.5 space-y-2.5">
             <div className="font-extrabold text-slate-800 flex items-center gap-1.5">
               <Lock className="w-4 h-4 text-slate-700" /> Stockage chiffré AES-GCM, purge post-synchro & MDM (§6.4 CDP)
+            </div>
+            <div className="flex flex-wrap gap-2 items-center">
+              <input
+                type="password"
+                value={encInput}
+                onChange={(e) => setEncInput(e.target.value)}
+                placeholder={encryptionEnabled ? 'Nouvelle phrase secrète (vide = désactiver)' : 'Phrase secrète AES-GCM 256 (≥ 8 car.)'}
+                className="flex-1 min-w-[200px] px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs"
+              />
+              <button
+                type="button"
+                onClick={async () => {
+                  const trimmed = encInput.trim();
+                  if (trimmed && trimmed.length < 8) {
+                    setCryptoOk('Erreur : phrase secrète de 8 caractères minimum.');
+                    return;
+                  }
+                  await onSetEncryptionPassphrase(trimmed);
+                  setEncInput('');
+                  setCryptoOk(trimmed ? 'Chiffrement AES-GCM 256 activé et appliqué aux fiches IndexedDB v2.' : 'Chiffrement local désactivé.');
+                }}
+                className={`px-3 py-1.5 rounded-lg text-white font-bold ${encryptionEnabled ? 'bg-slate-800 hover:bg-slate-900' : 'bg-emerald-700 hover:bg-emerald-800'}`}
+              >
+                {encryptionEnabled ? 'Mettre à jour / désactiver' : 'Chiffrer la base locale'}
+              </button>
             </div>
             <div className="flex flex-wrap gap-2">
               <button type="button" onClick={handleTestAes} className="px-3 py-1.5 rounded-lg border border-slate-300 bg-slate-50 font-bold">

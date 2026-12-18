@@ -22,12 +22,15 @@ async function fetchJson(url, opts = {}) {
   return data;
 }
 
-export async function exchangeArcGisOAuthToken({ portalUrl, clientId, clientSecret, code, redirectUri, codeVerifier }) {
+export async function exchangeArcGisOAuthToken({ portalUrl, clientId, clientSecret, code, redirectUri, codeVerifier, refreshToken }) {
   const tokenUrl = `${cleanBase(portalUrl)}/sharing/rest/oauth2/token`;
   const form = new URLSearchParams();
   form.set('client_id', clientId);
   form.set('f', 'json');
-  if (code) {
+  if (refreshToken) {
+    form.set('grant_type', 'refresh_token');
+    form.set('refresh_token', refreshToken);
+  } else if (code) {
     form.set('grant_type', 'authorization_code');
     form.set('code', code);
     form.set('redirect_uri', redirectUri);

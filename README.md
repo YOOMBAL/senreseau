@@ -45,4 +45,4 @@ npx cap sync android
 ```
 
 ## Limites matérielles / externes (hors sandbox)
-Le suivi complet et les spécifications d'exécution locale (18 chantiers priorisés `FIN-01` à `FIN-18` : PostGIS, MinIO/S3, GDAL, durcissement sécurité, ArcGIS OAuth2 PKCE, PMTiles/MBTiles, chiffrement IndexedDB, PWA, Android/Capacitor, GNSS/MDM et tests E2E) sont regroupés dans **[`docs/FINALISATION_LOCALE_REFERENCE.md`](docs/FINALISATION_LOCALE_REFERENCE.md)**.
+Le suivi complet des éléments déjà finalisés et des actions restant à exécuter en local (`FIN-01` à `FIN-18` : PostGIS, MinIO/S3, GDAL, HTTPS/Docker, ArcGIS OAuth2 PKCE Senelec, PMTiles réels, Workbox, Android/Capacitor, GNSS/MDM et tests E2E) est tenu à jour dans **[`docs/FINALISATION_LOCALE_REFERENCE.md`](docs/FINALISATION_LOCALE_REFERENCE.md)**.

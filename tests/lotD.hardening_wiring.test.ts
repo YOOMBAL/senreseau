@@ -1,0 +1,277 @@
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { getApiBaseUrl, resolveApiUrl, setApiBaseUrl } from '../src/api/client';
+import { createSeedWorkspace } from '../src/domain/seed';
+import {
+  base64ToBytes,
+  bytesToBase64,
+  decryptPayloadAesGcm,
+  encryptPayloadAesGcm,
+  loadWorkspaceNormalized,
+  saveWorkspaceNormalized,
+} from '../src/storage/normalizedDb';
+
+// @ts-expect-error ESM server modules tested directly
+import { assertProductionAuthConfig, getDemoUsersSeed, isSafeExternalUrl } from '../server/auth.mjs';
+// @ts-expect-error ESM server modules tested directly
+import { createApiServer } from '../server/index.mjs';
+
+function makeMemoryLocalStorage(): Storage {
+  const map = new Map<string, string>();
+  return {
+    get length() { return map.size; },
+    clear: () => map.clear(),
+    getItem: (k: string) => (map.has(k) ? map.get(k)! : null),
+    key: (i: number) => Array.from(map.keys())[i] ?? null,
+    removeItem: (k: string) => { map.delete(k); },
+    setItem: (k: string, v: string) => { map.set(k, String(v)); },
+  };
+}
+
+describe('LOT D — Durcissement sécurité, stockage chiffré, PWA & câblage', () => {
+  const savedEnv = { ...process.env };
+
+  afterEach(() => {
+    setApiBaseUrl('');
+    for (const k of Object.keys(process.env)) {
+      if (!(k in savedEnv)) delete process.env[k];
+    }
+    Object.assign(process.env, savedEnv);
+  });
+
+  it('encode/décode base64 par blocs sur un buffer > 128 Ko sans débordement de pile et chiffre le workspace', async () => {
+    const big = new Uint8Array(200_000);
+    for (let i = 0; i < big.length; i += 1) big[i] = (i * 31) & 255;
+    const b64 = bytesToBase64(big);
+    const back = base64ToBytes(b64);
+    expect(back.byteLength).toBe(200_000);
+    expect(back[123456]).toBe(big[123456]);
+
+    const env = await encryptPayloadAesGcm('A'.repeat(150_000), 'PhraseSecrete2026!');
+    expect(await decryptPayloadAesGcm(env, 'PhraseSecrete2026!')).toHaveLength(150_000);
+
+    // Chiffrement & verrouillage du fallback localStorage + persistance deletedIds/dirtyIds/activePmtilesUrl
+    const prevLs = (globalThis as { localStorage?: Storage }).localStorage;
+    (globalThis as { localStorage?: Storage }).localStorage = makeMemoryLocalStorage();
+    try {
+      const ws = {
+        ...createSeedWorkspace(),
+        deletedIds: ['CPT-DEL-1'],
+        dirtyIds: ['PST-DKR-001'],
+        activePmtilesUrl: 'https://tiles.senelec.sn/dakar.pmtiles',
+      };
+      const saved = await saveWorkspaceNormalized(ws, 'CoffreFort2026!');
+      expect(saved.engine).toContain('AES-GCM');
+
+      const raw = globalThis.localStorage.getItem('rgcs_fc_v2_fallback')!;
+      expect(raw).not.toContain('PST-DKR-001'); // Aucune donnée métier en clair
+
+      const locked = await loadWorkspaceNormalized();
+      expect(locked.locked).toBe(true);
+      expect(locked.data).toBeNull();
+
+      const wrong = await loadWorkspaceNormalized('MauvaisMotDePasse!');
+      expect(wrong.locked).toBe(true);
+
+      const ok = await loadWorkspaceNormalized('CoffreFort2026!');
+      expect(ok.locked).toBe(false);
+      expect(ok.data?.deletedIds).toEqual(['CPT-DEL-1']);
+      expect(ok.data?.dirtyIds).toEqual(['PST-DKR-001']);
+      expect(ok.data?.activePmtilesUrl).toBe('https://tiles.senelec.sn/dakar.pmtiles');
+    } finally {
+      (globalThis as { localStorage?: Storage }).localStorage = prevLs;
+    }
+  });
+
+  it('résout les URLs API (relatif sur web, absolu via setApiBaseUrl sur Android Capacitor)', () => {
+    expect(getApiBaseUrl()).toBe('');
+    expect(resolveApiUrl('/api/health')).toBe('/api/health');
+    setApiBaseUrl('https://rgcs.senelec.sn/');
+    expect(resolveApiUrl('/api/health')).toBe('https://rgcs.senelec.sn/api/health');
+    expect(resolveApiUrl('https://other.example/x')).toBe('https://other.example/x');
+  });
+
+  it('impose RGCS_JWT_SECRET en production, supprime les comptes démo et bloque les URLs SSRF', () => {
+    process.env.NODE_ENV = 'production';
+    delete process.env.RGCS_JWT_SECRET;
+    expect(() => assertProductionAuthConfig()).toThrow(/RGCS_JWT_SECRET/);
+    expect(getDemoUsersSeed()).toEqual([]);
+
+    process.env.RGCS_JWT_SECRET = 'a'.repeat(48);
+    expect(() => assertProductionAuthConfig()).not.toThrow();
+
+    expect(isSafeExternalUrl('http://127.0.0.1:8080/x').ok).toBe(false);
+    expect(isSafeExternalUrl('https://169.254.169.254/latest/meta-data').ok).toBe(false);
+    expect(isSafeExternalUrl('https://10.0.0.5/arcgis').ok).toBe(false);
+    expect(isSafeExternalUrl('https://localhost/arcgis').ok).toBe(false);
+    expect(isSafeExternalUrl('http://sig.senelec.sn/arcgis').ok).toBe(false); // HTTP interdit en prod
+    expect(isSafeExternalUrl('https://sig.senelec.sn/arcgis', 'sig.senelec.sn').ok).toBe(true);
+    expect(isSafeExternalUrl('https://evil.example/arcgis', 'sig.senelec.sn').ok).toBe(false);
+  });
+
+  it('applique CORS, rate-limit login (429), logout JWT, création de comptes, anti-SSRF, OAuth2 exchange & photos protégées', async () => {
+    process.env.RGCS_ALLOW_DEMO_USERS = 'true';
+    process.env.RGCS_DEMO_PASSWORD = 'HardenedPass2026!';
+    process.env.ALLOWED_ORIGINS = 'https://rgcs.senelec.sn';
+    process.env.RGCS_LOGIN_MAX_ATTEMPTS = '3';
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rgcs-hard-'));
+    const api = createApiServer({ dataDir: tmpDir, dbPath: path.join(tmpDir, 'h.sqlite'), photosDir: path.join(tmpDir, 'photos') });
+    await new Promise<void>((r) => api.server.listen(0, '127.0.0.1', () => r()));
+    const { port } = api.server.address() as { port: number };
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      // CORS & en-têtes sécurité
+      const okCors = await fetch(`${base}/api/health`, { headers: { Origin: 'https://rgcs.senelec.sn' } });
+      expect(okCors.headers.get('access-control-allow-origin')).toBe('https://rgcs.senelec.sn');
+      expect(okCors.headers.get('x-content-type-options')).toBe('nosniff');
+
+      const badCors = await fetch(`${base}/api/health`, { headers: { Origin: 'https://evil.example' } });
+      expect(badCors.headers.get('access-control-allow-origin')).toBeNull();
+
+      // Rate-limit login sur 4e tentative
+      for (let i = 0; i < 3; i += 1) {
+        const r = await fetch(`${base}/api/auth/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: 'agent.dakar', password: 'wrong' }),
+        });
+        expect(r.status).toBe(401);
+      }
+      const blocked = await fetch(`${base}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'agent.dakar', password: 'HardenedPass2026!' }),
+      });
+      expect(blocked.status).toBe(429);
+      expect(Number(blocked.headers.get('retry-after'))).toBeGreaterThan(0);
+
+      // Login admin (clé IP:username distincte)
+      const adminRes = await fetch(`${base}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'admin.sig', password: 'HardenedPass2026!' }),
+      });
+      expect(adminRes.status).toBe(200);
+      const { token: adminToken } = (await adminRes.json()) as { token: string };
+
+      // Création d'un vrai compte via POST /api/auth/users
+      const createRes = await fetch(`${base}/api/auth/users`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'agent.thies', fullName: 'Agent Thiès', role: 'AGENT_DEPART', delegation: 'DRCO', password: 'AgentPass2026!' }),
+      });
+      expect(createRes.status).toBe(201);
+
+      const agentLogin = await fetch(`${base}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'agent.thies', password: 'AgentPass2026!' }),
+      });
+      expect(agentLogin.status).toBe(200);
+      const { token: agentToken } = (await agentLogin.json()) as { token: string };
+
+      // Un agent ne peut pas créer de compte
+      const forbid = await fetch(`${base}/api/auth/users`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${agentToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'x', role: 'ADMIN_SIG', password: 'Password123!' }),
+      });
+      expect(forbid.status).toBe(403);
+
+      // Anti-SSRF sur proxy ArcGIS
+      const ssrf = await fetch(`${base}/api/arcgis/proxy/test`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ useLocalMock: false, featureServerUrl: 'http://169.254.169.254/latest/meta-data' }),
+      });
+      expect(ssrf.status).toBe(403);
+
+      // OAuth2 PKCE exchange contre serveur Esri mock
+      const oauth = await fetch(`${base}/api/arcgis/oauth/exchange`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ useLocalMock: true, clientId: 'rgcs-test', code: 'abc', redirectUri: 'https://rgcs.senelec.sn/oauth-callback', codeVerifier: 'xyz' }),
+      });
+      expect(oauth.status).toBe(200);
+      const oauthJson = (await oauth.json()) as { access_token: string };
+      expect(oauthJson.access_token).toBe('mock-esri-token-rgcs');
+
+      // Content-Type MBTiles corrigé
+      const mb = await fetch(`${base}/api/tiles/mbtiles`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'test_pack' }),
+      });
+      expect(mb.status).toBe(200);
+      expect(mb.headers.get('content-type')).toBe('application/vnd.sqlite3');
+
+      // Photo protégée par JWT
+      const payload = Buffer.from('fake-jpeg-bytes');
+      const up = await fetch(`${base}/api/photos`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${agentToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: 'PH-1', fileName: 'test.jpg', mimeType: 'image/jpeg', dataBase64: payload.toString('base64') }),
+      });
+      expect(up.status).toBe(200);
+      expect((await fetch(`${base}/api/photos/PH-1`)).status).toBe(401);
+      const dl = await fetch(`${base}/api/photos/PH-1`, { headers: { Authorization: `Bearer ${agentToken}` } });
+      expect(dl.status).toBe(200);
+      expect(Buffer.from(await dl.arrayBuffer()).equals(payload)).toBe(true);
+
+      // Logout révoque le JWT courant
+      const lo = await fetch(`${base}/api/auth/logout`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${agentToken}` },
+      });
+      expect(lo.status).toBe(200);
+      expect((await fetch(`${base}/api/auth/me`, { headers: { Authorization: `Bearer ${agentToken}` } })).status).toBe(401);
+
+      // Script CLI scripts/provision-user.mjs
+      const cliDb = path.join(tmpDir, 'cli.sqlite');
+      const out = execFileSync('node', [
+        'scripts/provision-user.mjs',
+        '--username', 'sup.prod',
+        '--name', 'Superviseur Prod',
+        '--role', 'SUPERVISEUR_N1',
+        '--delegation', 'ALL',
+        '--db', cliDb,
+      ], { env: { ...process.env, RGCS_USER_PASSWORD: 'ProdPassword2026!' }, encoding: 'utf8' });
+      expect(out).toContain('sup.prod');
+    } finally {
+      await api.closeAll();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('vérifie la présence des icônes PWA dans manifest.webmanifest et l’absence de mot de passe démo codé en dur', () => {
+    const manifest = JSON.parse(fs.readFileSync('public/manifest.webmanifest', 'utf8')) as {
+      icons?: { src: string; sizes: string; type: string }[];
+    };
+    expect(Array.isArray(manifest.icons)).toBe(true);
+    expect(manifest.icons!.map((i) => i.sizes)).toEqual(expect.arrayContaining(['192x192', '512x512']));
+    for (const icon of manifest.icons!) {
+      const fp = path.join('public', icon.src.replace(/^\/+/, ''));
+      expect(fs.existsSync(fp)).toBe(true);
+      const head = fs.readFileSync(fp).subarray(0, 4);
+      expect(head.equals(Buffer.from([0x89, 0x50, 0x4e, 0x47]))).toBe(true);
+    }
+
+    const literal = ['Rgcs', '2026!'].join('');
+    const scan = (dir: string) => {
+      for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, e.name);
+        if (e.isDirectory()) scan(full);
+        else if (/\.(ts|tsx|mjs|js)$/.test(e.name)) {
+          expect(fs.readFileSync(full, 'utf8')).not.toContain(literal);
+        }
+      }
+    };
+    scan('src');
+    scan('server');
+    scan('scripts');
+  });
+});

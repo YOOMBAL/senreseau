@@ -29,23 +29,28 @@ import { isPosteReadyForExport } from '../domain/qualityRules';
 import type {
   ArcGisLogEntry,
   AuditLogEntry,
+  AuthRole,
   CrsCode,
+  DelegationCode,
   NetworkEntity,
   UserSession,
   WorkspaceState,
 } from '../domain/types';
+import { blobToBase64, dataUrlToBase64, getPhotoBlob } from '../storage/normalizedDb';
 
 interface ArcGisConnectorProps {
   workspace: WorkspaceState;
   session: UserSession | null;
+  mdmAllowExport?: boolean | null;
   onImportEntities: (newPostes: NetworkEntity[]) => void;
+  onUpdateEntitiesMeta?: (updates: { id: string; objectId?: number }[]) => void;
   onAddLog: (entry: Omit<ArcGisLogEntry, 'id' | 'timestamp'>) => void;
   onMergeLayerSchema: (layerId: number, schemaJson: Record<string, unknown>) => void;
   onToast: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
 export function ArcGisConnector({
-  workspace, session, onImportEntities, onAddLog, onMergeLayerSchema, onToast,
+  workspace, session, mdmAllowExport = null, onImportEntities, onUpdateEntitiesMeta, onAddLog, onMergeLayerSchema, onToast,
 }: ArcGisConnectorProps) {
   const [tab, setTab] = useState<'rest' | 'exports' | 'security'>('rest');
   const [useLocalMock, setUseLocalMock] = useState(true);
@@ -53,6 +58,9 @@ export function ArcGisConnector({
   const [portalUrl, setPortalUrl] = useState('https://sig.senelec.sn/portal');
   const [clientId, setClientId] = useState('rgcs-field-collector');
   const [token, setToken] = useState('');
+  const [refreshToken, setRefreshToken] = useState('');
+  const [selectedLayerId, setSelectedLayerId] = useState<string>('ALL');
+  const [includeAttachments, setIncludeAttachments] = useState(true);
   const [gdbVersion, setGdbVersion] = useState('sde.RGCS_STAGING');
   const [serviceInfo, setServiceInfo] = useState<ArcGisServiceSummary | null>(null);
   const [busy, setBusy] = useState(false);
@@ -65,9 +73,11 @@ export function ArcGisConnector({
 
   const [auditInfo, setAuditInfo] = useState<{ items: AuditLogEntry[]; chainValid: boolean } | null>(null);
   const [users, setUsers] = useState<{ username: string; fullName: string; role: string; revoked: boolean }[]>([]);
+  const [newUser, setNewUser] = useState({ username: '', fullName: '', role: 'AGENT_DEPART' as AuthRole, delegation: 'Dakar' as DelegationCode | 'ALL', password: '' });
   const [wipeTarget, setWipeTarget] = useState('');
 
-  const canExport = !session || ['SUPERVISEUR_N1', 'CONTROLEUR_SENELEC', 'ADMIN_SIG'].includes(session.role);
+  const roleAllowsExport = !session || ['SUPERVISEUR_N1', 'CONTROLEUR_SENELEC', 'ADMIN_SIG'].includes(session.role);
+  const canExport = roleAllowsExport && mdmAllowExport !== false;
   const isAdmin = session?.role === 'ADMIN_SIG';
 
   const postes = workspace.entities.filter((e) => e.type === 'POSTE_HTA_BT');
@@ -99,6 +109,37 @@ export function ArcGisConnector({
     if (isAdmin) apiClient.listUsers(session.token).then((r) => setUsers(r.users)).catch(() => {});
   }, [tab, session?.token, isAdmin]);
 
+  // Échange automatique du code OAuth 2.0 PKCE au retour du portail ArcGIS (?code=...&state=...)
+  useEffect(() => {
+    if (!session?.token || typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const code = params.get('code');
+    const state = params.get('state');
+    const expectedState = sessionStorage.getItem('rgcs_pkce_state');
+    const verifier = sessionStorage.getItem('rgcs_pkce_verifier');
+    const savedPortal = sessionStorage.getItem('rgcs_pkce_portal') || portalUrl;
+    const savedClient = sessionStorage.getItem('rgcs_pkce_client') || clientId;
+    if (!code || !verifier || !expectedState || state !== expectedState) return;
+    sessionStorage.removeItem('rgcs_pkce_verifier');
+    sessionStorage.removeItem('rgcs_pkce_state');
+    apiClient
+      .arcgisOAuthExchange(session.token, {
+        portalUrl: savedPortal,
+        clientId: savedClient,
+        code,
+        redirectUri: `${window.location.origin}/oauth-callback`,
+        codeVerifier: verifier,
+      })
+      .then((res) => {
+        setToken(res.access_token);
+        if (res.refresh_token) setRefreshToken(res.refresh_token);
+        setUseLocalMock(false);
+        window.history.replaceState({}, '', '/');
+        onToast('Jeton OAuth 2.0 PKCE ArcGIS échangé avec succès.', 'success');
+      })
+      .catch((e) => onToast(`Erreur échange OAuth2 PKCE : ${(e as Error).message}`, 'error'));
+  }, [session?.token]); // eslint-disable-line react-hooks/exhaustive-deps
+
   const callArcGis = async (op: 'test' | 'schema' | 'pull' | 'push' | 'replica') => {
     if (!session?.token) {
       onToast('Connectez-vous au backend API (JWT) pour appeler le proxy ArcGIS REST.', 'error');
@@ -107,33 +148,106 @@ export function ArcGisConnector({
     setBusy(true);
     try {
       const base = { useLocalMock, featureServerUrl, token: token || undefined };
+      const targetLayers = selectedLayerId === 'ALL'
+        ? OBJECT_TYPES
+        : OBJECT_TYPES.filter((t) => String(t.layerId) === selectedLayerId);
+
       if (op === 'test') {
         const info = await apiClient.arcgisProxy<ArcGisServiceSummary>(session.token, 'test', base);
         setServiceInfo(info);
         onAddLog({ direction: 'Senelec → App', status: 'Succès', detail: `Connexion FeatureServer v${info.currentVersion} OK (${info.layers?.length || 0} couches).` });
         onToast('FeatureServer joint avec succès.', 'success');
       } else if (op === 'schema') {
-        const sch = await apiClient.arcgisProxy<Record<string, unknown>>(session.token, 'schema', { ...base, layerId: 0 });
-        onMergeLayerSchema(0, sch);
-        onAddLog({ direction: 'Senelec → App', status: 'Succès', detail: 'Domaines & sous-types ArcGIS (couche 0) fusionnés dans les Smart Forms.' });
-        onToast('Smart Forms synchronisés avec les domaines ArcGIS.', 'success');
+        let mergedCount = 0;
+        for (const t of targetLayers) {
+          try {
+            const sch = await apiClient.arcgisProxy<Record<string, unknown>>(session.token, 'schema', { ...base, layerId: t.layerId });
+            onMergeLayerSchema(t.layerId, sch);
+            mergedCount += 1;
+          } catch {
+            // Couche absente du FeatureServer cible
+          }
+        }
+        onAddLog({ direction: 'Senelec → App', status: 'Succès', detail: `Domaines & sous-types ArcGIS fusionnés sur ${mergedCount}/${targetLayers.length} couche(s).` });
+        onToast(`Smart Forms synchronisés (${mergedCount} couche(s)).`, 'success');
       } else if (op === 'pull') {
-        const res = await apiClient.arcgisProxy<{ features: { geometry: { type: string; coordinates: number[] }; properties: Record<string, unknown> }[]; pages: number }>(session.token, 'pull', { ...base, layerId: 0, pageSize: 2, outSR: crs === 'EPSG:32628' ? '32628' : '4326' });
+        const pullLayer = selectedLayerId === 'ALL' ? OBJECT_TYPES[0] : targetLayers[0] || OBJECT_TYPES[0];
+        const res = await apiClient.arcgisProxy<{ features: { geometry: { type: string; coordinates: number[] | number[][] }; properties: Record<string, unknown> }[]; pages: number }>(session.token, 'pull', { ...base, layerId: pullLayer.layerId, pageSize: 2, outSR: crs === 'EPSG:32628' ? '32628' : '4326' });
         const parsed = parseImportedPostes('arcgis.geojson', JSON.stringify({ type: 'FeatureCollection', features: res.features }), session.username, crs);
         onImportEntities(parsed);
-        onAddLog({ direction: 'Senelec → App', status: 'Succès', detail: `Pull paginé (${res.pages} page(s)) : ${parsed.length} poste(s) importé(s).` });
-        onToast(`${parsed.length} poste(s) importé(s) depuis ArcGIS (${res.pages} pages).`, 'success');
+        onAddLog({ direction: 'Senelec → App', status: 'Succès', detail: `Pull couche ${pullLayer.layerId} (${pullLayer.layer}, ${res.pages} page(s)) : ${parsed.length} objet(s) importé(s).` });
+        onToast(`${parsed.length} objet(s) importé(s) depuis ${pullLayer.layer} (${res.pages} pages).`, 'success');
       } else if (op === 'push') {
-        const list = getExportEntities().filter((e) => e.type === 'POSTE_HTA_BT');
-        if (!list.length) {
-          onToast('Aucun poste validé N1 à pousser.', 'error');
+        const exportable = getExportEntities();
+        let totalAdds = 0;
+        let totalUpdates = 0;
+        let totalAtts = 0;
+        const oidUpdates: { id: string; objectId?: number }[] = [];
+
+        for (const t of targetLayers) {
+          const list = exportable.filter((e) => e.type === t.key);
+          if (!list.length) continue;
+          const toAdd = list.filter((e) => !e.objectId);
+          const toUpdate = list.filter((e) => Boolean(e.objectId));
+          const adds = toAdd.length ? buildEsriJsonFeatures(toAdd, crs) : [];
+          const updates = toUpdate.length
+            ? buildEsriJsonFeatures(toUpdate, crs).map((f, idx) => ({ ...f, attributes: { ...f.attributes, OBJECTID: toUpdate[idx].objectId } }))
+            : [];
+          const res = await apiClient.arcgisProxy<{
+            addResults?: { objectId?: number; success: boolean }[];
+            updateResults?: { objectId?: number; success: boolean }[];
+          }>(session.token, 'push', { ...base, layerId: t.layerId, adds, updates, gdbVersion });
+
+          const paired: { entity: NetworkEntity; oid?: number }[] = [];
+          (res.addResults || []).forEach((r, idx) => {
+            if (r.success) {
+              totalAdds += 1;
+              if (r.objectId) oidUpdates.push({ id: toAdd[idx].id, objectId: r.objectId });
+              paired.push({ entity: toAdd[idx], oid: r.objectId });
+            }
+          });
+          (res.updateResults || []).forEach((r, idx) => {
+            if (r.success) {
+              totalUpdates += 1;
+              paired.push({ entity: toUpdate[idx], oid: r.objectId || toUpdate[idx].objectId });
+            }
+          });
+
+          if (includeAttachments) {
+            for (const { entity, oid } of paired) {
+              if (!oid || !entity.photoId) continue;
+              const ph = workspace.photos[entity.photoId];
+              if (!ph) continue;
+              let b64 = '';
+              if (ph.dataUrl) b64 = dataUrlToBase64(ph.dataUrl);
+              else if (ph.blobStored) {
+                const blob = await getPhotoBlob(ph.id).catch(() => null);
+                if (blob) b64 = await blobToBase64(blob);
+              }
+              if (!b64) continue;
+              try {
+                await apiClient.arcgisProxy(session.token, 'attachment', {
+                  ...base,
+                  layerId: t.layerId,
+                  objectId: oid,
+                  fileName: ph.fileName,
+                  mimeType: ph.mimeType || 'image/jpeg',
+                  dataBase64: b64,
+                });
+                totalAtts += 1;
+              } catch {
+                // Poursuivre le lot si une pièce jointe échoue
+              }
+            }
+          }
+        }
+        if (totalAdds === 0 && totalUpdates === 0) {
+          onToast('Aucun objet validé N1 à pousser sur la sélection.', 'error');
           return;
         }
-        const adds = buildEsriJsonFeatures(list, crs);
-        const res = await apiClient.arcgisProxy<{ addResults?: { success: boolean }[] }>(session.token, 'push', { ...base, layerId: 0, adds, gdbVersion });
-        const ok = (res.addResults || []).filter((x) => x.success).length;
-        onAddLog({ direction: 'App → Senelec', status: 'Succès', detail: `applyEdits (${gdbVersion}) : ${ok}/${list.length} poste(s) poussé(s) en staging.` });
-        onToast(`applyEdits réussi : ${ok} objet(s) transmis.`, 'success');
+        if (oidUpdates.length) onUpdateEntitiesMeta?.(oidUpdates);
+        onAddLog({ direction: 'App → Senelec', status: 'Succès', detail: `applyEdits (${gdbVersion}) : ${totalAdds} ajout(s), ${totalUpdates} màj, ${totalAtts} pièce(s) jointe(s).` });
+        onToast(`applyEdits réussi : ${totalAdds} ajout(s), ${totalUpdates} màj, ${totalAtts} photo(s).`, 'success');
       } else if (op === 'replica') {
         const res = await apiClient.arcgisProxy<{ status: string }>(session.token, 'replica', { ...base, replicaName: 'RGCS_TABLET_REPLICA' });
         onAddLog({ direction: 'Senelec → App', status: 'Succès', detail: `createReplica asynchrone : ${res.status}.` });
@@ -149,15 +263,20 @@ export function ArcGisConnector({
 
   const handleOAuthPkce = async () => {
     const pkce = await generatePkcePair();
+    const state = crypto.randomUUID();
     sessionStorage.setItem('rgcs_pkce_verifier', pkce.codeVerifier);
+    sessionStorage.setItem('rgcs_pkce_state', state);
+    sessionStorage.setItem('rgcs_pkce_portal', portalUrl);
+    sessionStorage.setItem('rgcs_pkce_client', clientId);
     const url = buildArcGisAuthorizeUrl({
       portalUrl,
       clientId,
       redirectUri: `${window.location.origin}/oauth-callback`,
       codeChallenge: pkce.codeChallenge,
+      state,
     });
     await navigator.clipboard?.writeText(url).catch(() => {});
-    onToast('URL OAuth 2.0 PKCE S256 générée et copiée dans le presse-papiers.', 'success');
+    onToast('URL OAuth 2.0 PKCE S256 (avec state) générée et copiée.', 'success');
   };
 
   return (
@@ -202,15 +321,47 @@ export function ArcGisConnector({
               </div>
             )}
 
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-2">
               <input type="text" value={gdbVersion} onChange={(e) => setGdbVersion(e.target.value)} placeholder="gdbVersion (branch versioning)" className="px-2.5 py-1.5 rounded border border-slate-300 font-mono text-[11px]" />
+              <select value={selectedLayerId} onChange={(e) => setSelectedLayerId(e.target.value)} className="px-2.5 py-1.5 rounded border border-slate-300 font-bold">
+                <option value="ALL">Toutes les couches (0–11)</option>
+                {OBJECT_TYPES.map((t) => <option key={t.key} value={String(t.layerId)}>{t.layerId} · {t.layer}</option>)}
+              </select>
               <select value={crs} onChange={(e) => setCrs(e.target.value as CrsCode)} className="px-2.5 py-1.5 rounded border border-slate-300 font-bold">
                 <option value="EPSG:4326">WGS 84 (EPSG:4326)</option>
                 <option value="EPSG:32628">UTM Zone 28N (EPSG:32628 — Sénégal)</option>
               </select>
               <button type="button" onClick={handleOAuthPkce} className="px-2.5 py-1.5 rounded bg-slate-800 text-white font-bold flex items-center justify-center gap-1">
-                <KeyRound className="w-3.5 h-3.5" /> Générer URL OAuth2 PKCE
+                <KeyRound className="w-3.5 h-3.5" /> URL OAuth2 PKCE
               </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3 text-[11px]">
+              <label className="flex items-center gap-1.5 font-semibold text-slate-700 cursor-pointer">
+                <input type="checkbox" checked={includeAttachments} onChange={(e) => setIncludeAttachments(e.target.checked)} />
+                Joindre les photos (/addAttachment)
+              </label>
+              {refreshToken && session?.token && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      const r = await apiClient.arcgisOAuthExchange(session.token!, { portalUrl, clientId, refreshToken });
+                      setToken(r.access_token);
+                      if (r.refresh_token) setRefreshToken(r.refresh_token);
+                      onToast('Jeton ArcGIS renouvelé.', 'success');
+                    } catch (e) {
+                      onToast((e as Error).message, 'error');
+                    }
+                  }}
+                  className="text-blue-700 font-bold underline"
+                >
+                  Rafraîchir jeton OAuth2
+                </button>
+              )}
+              {mdmAllowExport === false && (
+                <span className="text-red-700 font-bold">Export bloqué par politique MDM (allow_export=false).</span>
+              )}
             </div>
 
             <div className="flex flex-wrap gap-2 pt-1">
@@ -418,6 +569,34 @@ export function ArcGisConnector({
                     </button>
                   </div>
                 ))}
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5 pt-2 border-t border-slate-200">
+                <input type="text" value={newUser.username} onChange={(e) => setNewUser((u) => ({ ...u, username: e.target.value }))} placeholder="identifiant" className="px-2 py-1 rounded border border-slate-300 font-mono text-[11px]" />
+                <input type="text" value={newUser.fullName} onChange={(e) => setNewUser((u) => ({ ...u, fullName: e.target.value }))} placeholder="Nom complet" className="px-2 py-1 rounded border border-slate-300 text-[11px]" />
+                <select value={newUser.role} onChange={(e) => setNewUser((u) => ({ ...u, role: e.target.value as AuthRole }))} className="px-2 py-1 rounded border border-slate-300 text-[11px]">
+                  <option value="AGENT_DEPART">AGENT_DEPART</option>
+                  <option value="AGENT_POSTE">AGENT_POSTE</option>
+                  <option value="SUPERVISEUR_N1">SUPERVISEUR_N1</option>
+                  <option value="CONTROLEUR_SENELEC">CONTROLEUR_SENELEC</option>
+                  <option value="ADMIN_SIG">ADMIN_SIG</option>
+                </select>
+                <input type="password" value={newUser.password} onChange={(e) => setNewUser((u) => ({ ...u, password: e.target.value }))} placeholder="Mot de passe (≥8)" className="px-2 py-1 rounded border border-slate-300 text-[11px]" />
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      const r = await apiClient.createUser(session.token!, newUser);
+                      setUsers((prev) => [...prev, r.user].sort((a, b) => a.username.localeCompare(b.username)));
+                      setNewUser({ username: '', fullName: '', role: 'AGENT_DEPART', delegation: 'Dakar', password: '' });
+                      onToast(`Compte ${r.user.username} créé.`, 'success');
+                    } catch (e) {
+                      onToast((e as Error).message, 'error');
+                    }
+                  }}
+                  className="px-2 py-1 rounded bg-emerald-600 text-white font-bold text-[11px]"
+                >
+                  + Créer compte
+                </button>
               </div>
               <div className="flex gap-2 pt-2 border-t border-slate-200">
                 <input type="text" value={wipeTarget} onChange={(e) => setWipeTarget(e.target.value)} placeholder="ID terminal à effacer à distance (ex: AND10-XXXX)" className="flex-1 px-2 py-1 rounded border border-slate-300 font-mono text-[11px]" />

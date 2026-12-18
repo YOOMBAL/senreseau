@@ -9,7 +9,9 @@ interface AuthModalProps {
   session: UserSession | null;
   deviceId: string;
   backendReachable: boolean;
+  allowOfflineDemo?: boolean;
   onAuthenticated: (session: UserSession) => void;
+  onLogout?: () => void;
   onClose?: () => void;
 }
 
@@ -21,8 +23,8 @@ const LOCAL_PROFILES: { username: string; fullName: string; role: AuthRole }[] =
   { username: 'admin.sig', fullName: 'Administrateur SIG / DSI', role: 'ADMIN_SIG' },
 ];
 
-export function AuthModal({ open, session, deviceId, backendReachable, onAuthenticated, onClose }: AuthModalProps) {
-  const [username, setUsername] = useState(session?.username || 'admin.sig');
+export function AuthModal({ open, session, deviceId, backendReachable, allowOfflineDemo = true, onAuthenticated, onLogout, onClose }: AuthModalProps) {
+  const [username, setUsername] = useState(session?.username || (allowOfflineDemo ? 'admin.sig' : ''));
   const [password, setPassword] = useState('');
   const [charterChecked, setCharterChecked] = useState(Boolean(session?.charterAccepted));
   const [error, setError] = useState('');
@@ -101,21 +103,23 @@ export function AuthModal({ open, session, deviceId, backendReachable, onAuthent
         </div>
 
         <form onSubmit={handleBackendLogin} className="p-5 space-y-4">
-          <div className="flex flex-wrap gap-1.5">
-            {LOCAL_PROFILES.map((p) => (
-              <button
-                key={p.username}
-                type="button"
-                onClick={() => setUsername(p.username)}
-                className={`text-[11px] px-2.5 py-1 rounded-full border font-semibold ${
-                  username === p.username ? 'bg-blue-600 text-white border-blue-600' : 'bg-slate-50 text-slate-700 border-slate-300'
-                }`}
-                title={AUTH_ROLE_LABELS[p.role]}
-              >
-                {p.username}
-              </button>
-            ))}
-          </div>
+          {allowOfflineDemo && (
+            <div className="flex flex-wrap gap-1.5">
+              {LOCAL_PROFILES.map((p) => (
+                <button
+                  key={p.username}
+                  type="button"
+                  onClick={() => setUsername(p.username)}
+                  className={`text-[11px] px-2.5 py-1 rounded-full border font-semibold ${
+                    username === p.username ? 'bg-blue-600 text-white border-blue-600' : 'bg-slate-50 text-slate-700 border-slate-300'
+                  }`}
+                  title={AUTH_ROLE_LABELS[p.role]}
+                >
+                  {p.username}
+                </button>
+              ))}
+            </div>
+          )}
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
@@ -170,14 +174,25 @@ export function AuthModal({ open, session, deviceId, backendReachable, onAuthent
               <UserCheck className="w-4 h-4" />
               {loading ? 'Authentification…' : backendReachable ? 'Connexion API sécurisée (JWT)' : 'API hors ligne'}
             </button>
-            <button
-              type="button"
-              onClick={handleOfflineLocal}
-              className="py-2.5 px-4 rounded-xl border border-slate-300 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold flex items-center justify-center gap-1.5"
-            >
-              {backendReachable ? <CheckCircle2 className="w-4 h-4" /> : <WifiOff className="w-4 h-4" />}
-              Session hors-ligne locale
-            </button>
+            {allowOfflineDemo && (
+              <button
+                type="button"
+                onClick={handleOfflineLocal}
+                className="py-2.5 px-4 rounded-xl border border-slate-300 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold flex items-center justify-center gap-1.5"
+              >
+                {backendReachable ? <CheckCircle2 className="w-4 h-4" /> : <WifiOff className="w-4 h-4" />}
+                Session hors-ligne locale
+              </button>
+            )}
+            {session?.token && onLogout && (
+              <button
+                type="button"
+                onClick={onLogout}
+                className="py-2.5 px-3 rounded-xl border border-red-300 bg-red-50 hover:bg-red-100 text-red-700 text-xs font-bold"
+              >
+                Déconnexion
+              </button>
+            )}
           </div>
           <p className="text-[10px] text-slate-500">
             En environnement sandbox local, le mot de passe est défini par la variable serveur <code className="font-mono">RGCS_DEMO_PASSWORD</code>. Désactivé en production (<code className="font-mono">RGCS_ALLOW_DEMO_USERS=false</code>).

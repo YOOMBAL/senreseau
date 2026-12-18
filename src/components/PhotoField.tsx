@@ -1,9 +1,10 @@
-import React, { useRef } from 'react';
-import { Camera, CheckCircle2, Trash2, Upload } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { Camera, CheckCircle2, Cloud, Trash2, Upload } from 'lucide-react';
+import { apiClient } from '../api/client';
 import { formatBytes } from '../domain/engineering';
 import { createFieldPhotoDataUrl } from '../domain/seed';
 import type { FieldPhoto } from '../domain/types';
-import { compressImageFileToBlob, savePhotoBlob } from '../storage/normalizedDb';
+import { compressImageFileToBlob, getPhotoBlob, savePhotoBlob } from '../storage/normalizedDb';
 
 interface PhotoFieldProps {
   photo: FieldPhoto | null;
@@ -14,10 +15,17 @@ interface PhotoFieldProps {
   lat: number;
   lon: number;
   actor: string;
+  authToken?: string | null;
+  allowSimulatedPhoto?: boolean;
   onChange: (photo: FieldPhoto | null) => void;
   label?: string;
   compact?: boolean;
 }
+
+const DEFAULT_ALLOW_DEMO = Boolean(
+  import.meta.env?.DEV ||
+  (import.meta as unknown as { env?: Record<string, string | undefined> })?.env?.VITE_ALLOW_DEMO_PHOTO === 'true'
+);
 
 export function PhotoField({
   photo,
@@ -28,22 +36,71 @@ export function PhotoField({
   lat,
   lon,
   actor,
+  authToken = null,
+  allowSimulatedPhoto = DEFAULT_ALLOW_DEMO,
   onChange,
   label = 'Photo terrain obligatoire',
   compact = false,
 }: PhotoFieldProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const [resolvedSrc, setResolvedSrc] = useState<string | null>(null);
+
+  // Réhydratation du Blob binaire IndexedDB ou téléchargement authentifié (Bearer JWT)
+  useEffect(() => {
+    let active = true;
+    let objectUrl: string | null = null;
+
+    if (!photo) {
+      setResolvedSrc(null);
+      return undefined;
+    }
+    if (photo.dataUrl) {
+      setResolvedSrc(photo.dataUrl);
+      return undefined;
+    }
+
+    (async () => {
+      if (photo.blobStored) {
+        const blob = await getPhotoBlob(photo.id).catch(() => null);
+        if (blob && active) {
+          objectUrl = URL.createObjectURL(blob);
+          setResolvedSrc(objectUrl);
+          return;
+        }
+      }
+      if (photo.remoteUrl && authToken) {
+        try {
+          const blob = await apiClient.fetchPhotoBlob(authToken, photo.remoteUrl);
+          if (active) {
+            objectUrl = URL.createObjectURL(blob);
+            setResolvedSrc(objectUrl);
+            return;
+          }
+        } catch {
+          // Photo distante indisponible hors-ligne
+        }
+      }
+      if (active) setResolvedSrc(null);
+    })();
+
+    return () => {
+      active = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [photo?.id, photo?.dataUrl, photo?.blobStored, photo?.remoteUrl, authToken]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     const id = `PH-${Date.now()}-${Math.floor(Math.random() * 999)}`;
-    const compressed = await compressImageFileToBlob(file, 1600, 0.78);
+    const nowIso = new Date().toISOString();
+    const watermark = `${nowIso.slice(0, 19).replace('T', ' ')} UTC | ${lat.toFixed(5)}, ${lon.toFixed(5)} | ${expectedFileName}`;
+    const compressed = await compressImageFileToBlob(file, 1600, 0.78, watermark);
     await savePhotoBlob(id, compressed.blob);
     onChange({
       id,
       fileName: expectedFileName,
-      capturedAt: new Date().toISOString(),
+      capturedAt: nowIso,
       capturedBy: actor,
       mimeType: compressed.mimeType,
       sizeBytes: compressed.sizeBytes,
@@ -88,7 +145,7 @@ export function PhotoField({
         </span>
         {photo && (
           <span className="text-[11px] font-semibold text-emerald-700 flex items-center gap-1">
-            <CheckCircle2 className="w-3.5 h-3.5" />
+            {photo.remoteUrl ? <span title="Synchronisée sur le serveur"><Cloud className="w-3.5 h-3.5 text-blue-600" /></span> : <CheckCircle2 className="w-3.5 h-3.5" />}
             {photo.sizeBytes ? formatBytes(photo.sizeBytes) : 'OK'}
           </span>
         )}
@@ -96,12 +153,16 @@ export function PhotoField({
 
       {photo ? (
         <div className="space-y-1.5">
-          {(photo.dataUrl || photo.remoteUrl) && (
+          {resolvedSrc ? (
             <img
-              src={photo.dataUrl || photo.remoteUrl}
+              src={resolvedSrc}
               alt={photo.fileName}
               className={`w-full object-cover rounded-lg border border-slate-200 ${compact ? 'h-24' : 'h-32'}`}
             />
+          ) : (
+            <div className={`w-full rounded-lg border border-dashed border-slate-300 bg-slate-100 flex items-center justify-center text-[10px] text-slate-500 ${compact ? 'h-16' : 'h-20'}`}>
+              {photo.remoteUrl && !authToken ? 'Connectez-vous (JWT) pour charger la photo distante' : 'Aperçu local purgé / indisponible'}
+            </div>
           )}
           <div className="flex items-center justify-between gap-2">
             <span className="text-[10px] font-mono text-slate-600 truncate" title={photo.fileName}>
@@ -122,7 +183,7 @@ export function PhotoField({
           <div className="text-[10px] font-mono text-slate-500 truncate" title={expectedFileName}>
             Nom Senelec : {expectedFileName}
           </div>
-          <div className="grid grid-cols-2 gap-2">
+          <div className={`grid gap-2 ${allowSimulatedPhoto ? 'grid-cols-2' : 'grid-cols-1'}`}>
             <button
               type="button"
               onClick={() => inputRef.current?.click()}
@@ -131,14 +192,16 @@ export function PhotoField({
               <Upload className="w-3.5 h-3.5" />
               Caméra / Fichier
             </button>
-            <button
-              type="button"
-              onClick={handleCapturePreview}
-              className="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-900 text-white text-xs font-bold"
-            >
-              <Camera className="w-3.5 h-3.5" />
-              Capture test
-            </button>
+            {allowSimulatedPhoto && (
+              <button
+                type="button"
+                onClick={handleCapturePreview}
+                className="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-900 text-white text-xs font-bold"
+              >
+                <Camera className="w-3.5 h-3.5" />
+                Capture test
+              </button>
+            )}
           </div>
           <input
             ref={inputRef}

@@ -2,6 +2,15 @@ import crypto from 'node:crypto';
 
 const EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
 
+export function assertProductionAuthConfig() {
+  if (process.env.NODE_ENV === 'production') {
+    const secret = process.env.RGCS_JWT_SECRET || '';
+    if (secret.length < 32) {
+      throw new Error('RGCS_JWT_SECRET (>= 32 caractères) est obligatoire lorsque NODE_ENV=production.');
+    }
+  }
+}
+
 export function getJwtSecret() {
   return process.env.RGCS_JWT_SECRET || EPHEMERAL_SECRET;
 }
@@ -33,7 +42,7 @@ function fromB64url(str) {
 export function signJwt(payload, expiresInSec = 12 * 3600) {
   const header = { alg: 'HS256', typ: 'JWT' };
   const now = Math.floor(Date.now() / 1000);
-  const body = { ...payload, iat: now, exp: now + expiresInSec };
+  const body = { ...payload, jti: crypto.randomUUID(), iat: now, exp: now + expiresInSec };
   const headB64 = b64url(JSON.stringify(header));
   const bodyB64 = b64url(JSON.stringify(body));
   const sig = crypto
@@ -104,9 +113,52 @@ export function hasAnyRole(user, allowed) {
   return allowed.includes(user.role);
 }
 
-// Comptes de démonstration provisionnés uniquement en mode dev/sandbox (RGCS_ALLOW_DEMO_USERS !== 'false')
+export const VALID_AUTH_ROLES = ['AGENT_POSTE', 'AGENT_DEPART', 'SUPERVISEUR_N1', 'CONTROLEUR_SENELEC', 'ADMIN_SIG'];
+
+export function isSafeExternalUrl(rawUrl, allowedHostsCsv = process.env.ARCGIS_ALLOWED_HOSTS || '') {
+  try {
+    const u = new URL(String(rawUrl));
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return { ok: false, reason: 'Protocole HTTP(S) requis.' };
+    if (process.env.NODE_ENV === 'production' && u.protocol !== 'https:') {
+      return { ok: false, reason: 'HTTPS obligatoire en production.' };
+    }
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (
+      host === 'localhost' ||
+      host === '0.0.0.0' ||
+      host === '::1' ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      /^127\./.test(host) ||
+      /^10\./.test(host) ||
+      /^192\.168\./.test(host) ||
+      /^169\.254\./.test(host) ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+      /^(fc|fd)[0-9a-f]{2}:/i.test(host) ||
+      /^fe80:/i.test(host)
+    ) {
+      return { ok: false, reason: 'Hôte réseau privé/interne interdit (protection SSRF).' };
+    }
+    const allowlist = String(allowedHostsCsv)
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    if (allowlist.length > 0 && !allowlist.some((a) => host === a || host.endsWith(`.${a}`))) {
+      return { ok: false, reason: `Hôte ${host} absent de ARCGIS_ALLOWED_HOSTS.` };
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, reason: 'URL cible invalide.' };
+  }
+}
+
+// Comptes de démonstration provisionnés uniquement hors production (RGCS_ALLOW_DEMO_USERS !== 'false')
 export function getDemoUsersSeed() {
-  const devPass = process.env.RGCS_DEMO_PASSWORD || 'Rgcs2026!';
+  if (process.env.NODE_ENV === 'production' || process.env.RGCS_ALLOW_DEMO_USERS === 'false') return [];
+  const devPass = process.env.RGCS_DEMO_PASSWORD || crypto.randomBytes(12).toString('base64url');
+  if (!process.env.RGCS_DEMO_PASSWORD) {
+    console.warn('[RGCS AUTH] RGCS_DEMO_PASSWORD absent : un mot de passe éphémère a été généré pour les comptes de démonstration.');
+  }
   return [
     { username: 'agent.dakar', fullName: 'Agent Départ Dakar', role: 'AGENT_DEPART', delegation: 'Dakar', equipeCode: 'EQ-DEP-DKR-014', password: devPass },
     { username: 'agent.poste.dkr', fullName: 'Agent Poste Dakar', role: 'AGENT_POSTE', delegation: 'Dakar', equipeCode: 'EQ-PST-DKR-002', password: devPass },

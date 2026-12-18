@@ -5,20 +5,52 @@ import type {
   SyncQueueItem,
   WorkspaceState,
 } from '../domain/types';
+import { clearNativeAppStorage } from '../native/androidBridge';
 
 /* ============================================================================
  * Stockage local normalisé IndexedDB v2 (fin du JSON.stringify monolithique)
  * - Stores séparés : entities, photos_meta, photo_blobs (Blob binaire),
  *   sync_queue, audit_logs, tiles, kv
- * - Chiffrement optionnel AES-GCM 256 via Web Crypto API (PBKDF2)
- * - Compression photo JPEG (canvas) & purge post-synchronisation
- * - Effacement complet à distance (MDM)
+ * - Chiffrement effectif AES-GCM 256 via Web Crypto API (PBKDF2, par fiche)
+ * - Encodage base64 par blocs (sans débordement de pile)
+ * - Écritures différentielles (suppression des seules clés obsolètes)
+ * - Compression photo JPEG (canvas) avec filigrane GPS/horodatage optionnel
+ * - Purge post-synchronisation & effacement complet MDM (v1 + v2 + caches SW)
  * ========================================================================== */
 
 const DB_NAME = 'RGCS_FIELD_COLLECTOR_V2';
+const LEGACY_DB_NAME = 'RGCS_FIELD_COLLECTOR_DB';
 const DB_VERSION = 2;
-const STORES = ['entities', 'photos_meta', 'photo_blobs', 'sync_queue', 'audit_logs', 'tiles', 'kv'] as const;
 const LS_FALLBACK = 'rgcs_fc_v2_fallback';
+const B64_CHUNK = 8192;
+
+export function bytesToBase64(bytes: Uint8Array): string {
+  if (typeof btoa !== 'function') return Buffer.from(bytes).toString('base64');
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += B64_CHUNK) {
+    const slice = bytes.subarray(i, i + B64_CHUNK);
+    bin += String.fromCharCode.apply(null, Array.from(slice));
+  }
+  return btoa(bin);
+}
+
+export function base64ToBytes(b64: string): Uint8Array {
+  if (typeof atob !== 'function') return new Uint8Array(Buffer.from(b64, 'base64'));
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+export async function blobToBase64(blob: Blob): Promise<string> {
+  const buf = new Uint8Array(await blob.arrayBuffer());
+  return bytesToBase64(buf);
+}
+
+export function dataUrlToBase64(dataUrl: string): string {
+  const idx = dataUrl.indexOf(',');
+  return idx >= 0 ? dataUrl.slice(idx + 1) : dataUrl;
+}
 
 function isIndexedDbAvailable(): boolean {
   return typeof indexedDB !== 'undefined';
@@ -74,43 +106,64 @@ export async function deriveAesKey(passphrase: string, salt: Uint8Array): Promis
   );
 }
 
-export async function encryptPayloadAesGcm(plaintext: string, passphrase: string): Promise<{
+export interface AesGcmEnvelope {
   saltB64: string;
   ivB64: string;
   cipherB64: string;
-}> {
+}
+
+interface EncryptedRecord<TId extends string = string> {
+  id?: TId;
+  __enc: true;
+  ivB64: string;
+  cipherB64: string;
+}
+
+function isEncryptedRecord(v: unknown): v is EncryptedRecord {
+  return Boolean(v && typeof v === 'object' && (v as EncryptedRecord).__enc === true && typeof (v as EncryptedRecord).cipherB64 === 'string');
+}
+
+async function encryptWithKey(value: unknown, key: CryptoKey, id?: string): Promise<EncryptedRecord> {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const plain = new TextEncoder().encode(JSON.stringify(value));
+  const cipher = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv as BufferSource }, key, plain));
+  return id !== undefined
+    ? { id, __enc: true, ivB64: bytesToBase64(iv), cipherB64: bytesToBase64(cipher) }
+    : { __enc: true, ivB64: bytesToBase64(iv), cipherB64: bytesToBase64(cipher) };
+}
+
+async function decryptWithKey<T>(rec: EncryptedRecord, key: CryptoKey): Promise<T> {
+  const iv = base64ToBytes(rec.ivB64);
+  const cipher = base64ToBytes(rec.cipherB64);
+  const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: iv as BufferSource }, key, cipher as BufferSource);
+  return JSON.parse(new TextDecoder().decode(plain)) as T;
+}
+
+export async function encryptPayloadAesGcm(plaintext: string, passphrase: string): Promise<AesGcmEnvelope> {
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const key = await deriveAesKey(passphrase, salt);
   const cipher = new Uint8Array(
     await crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv as BufferSource }, key, new TextEncoder().encode(plaintext))
   );
-  const toB64 = (b: Uint8Array) =>
-    typeof btoa === 'function' ? btoa(String.fromCharCode(...b)) : Buffer.from(b).toString('base64');
-  return { saltB64: toB64(salt), ivB64: toB64(iv), cipherB64: toB64(cipher) };
+  return { saltB64: bytesToBase64(salt), ivB64: bytesToBase64(iv), cipherB64: bytesToBase64(cipher) };
 }
 
-export async function decryptPayloadAesGcm(
-  box: { saltB64: string; ivB64: string; cipherB64: string },
-  passphrase: string
-): Promise<string> {
-  const fromB64 = (s: string) =>
-    typeof atob === 'function'
-      ? Uint8Array.from(atob(s), (c) => c.charCodeAt(0))
-      : new Uint8Array(Buffer.from(s, 'base64'));
-  const salt = fromB64(box.saltB64);
-  const iv = fromB64(box.ivB64);
-  const cipher = fromB64(box.cipherB64);
+export async function decryptPayloadAesGcm(box: AesGcmEnvelope, passphrase: string): Promise<string> {
+  const salt = base64ToBytes(box.saltB64);
+  const iv = base64ToBytes(box.ivB64);
+  const cipher = base64ToBytes(box.cipherB64);
   const key = await deriveAesKey(passphrase, salt);
   const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: iv as BufferSource }, key, cipher as BufferSource);
   return new TextDecoder().decode(plain);
 }
 
-// Compression photo JPEG côté navigateur (évite les fichiers 13 Mpx de 5 Mo)
+// Compression photo JPEG côté navigateur (évite les fichiers 13 Mpx de 5 Mo) + filigrane optionnel
 export async function compressImageFileToBlob(
   file: Blob,
   maxDimension = 1600,
-  quality = 0.78
+  quality = 0.78,
+  watermarkText?: string
 ): Promise<{ blob: Blob; dataUrl: string; sizeBytes: number; mimeType: string }> {
   const dataUrlOrig = await new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
@@ -141,6 +194,17 @@ export async function compressImageFileToBlob(
         return;
       }
       ctx.drawImage(img, 0, 0, width, height);
+      if (watermarkText && width >= 200 && height >= 120) {
+        const fontSize = Math.max(11, Math.min(20, Math.round(width * 0.018)));
+        const pad = Math.round(fontSize * 0.6);
+        const barH = fontSize + pad * 2;
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.72)';
+        ctx.fillRect(0, height - barH, width, barH);
+        ctx.fillStyle = '#f8fafc';
+        ctx.font = `600 ${fontSize}px monospace`;
+        ctx.textBaseline = 'middle';
+        ctx.fillText(watermarkText.slice(0, 120), pad, height - barH / 2);
+      }
       canvas.toBlob(
         (blob) => {
           if (!blob) {
@@ -203,47 +267,29 @@ export async function putSingleEntity(entity: NetworkEntity): Promise<void> {
   db.close();
 }
 
-// Synchronisation différentielle du workspace dans les stores normalisés
+async function syncKeyedStore(store: IDBObjectStore, records: { id?: string }[]): Promise<void> {
+  const existingKeys = (await reqPromise<IDBValidKey[]>(store.getAllKeys())).map(String);
+  const keep = new Set<string>();
+  for (const rec of records) {
+    if (rec.id !== undefined) keep.add(String(rec.id));
+    store.put(rec);
+  }
+  for (const k of existingKeys) {
+    if (!keep.has(k)) store.delete(k);
+  }
+}
+
+// Synchronisation différentielle du workspace dans les stores normalisés (chiffrement AES-GCM réel optionnel)
 export async function saveWorkspaceNormalized(
   ws: WorkspaceState,
   encryptionPassphrase?: string
 ): Promise<{ engine: string; bytes: number }> {
-  if (!isIndexedDbAvailable()) {
-    try {
-      const compact = JSON.stringify({ ...ws, photos: stripLargeDataUrls(ws.photos) });
-      localStorage.setItem(LS_FALLBACK, compact);
-      return { engine: 'localStorage', bytes: compact.length };
-    } catch {
-      return { engine: 'mémoire', bytes: 0 };
-    }
-  }
-
-  const db = await openDb();
-  const tx = db.transaction(['entities', 'photos_meta', 'sync_queue', 'audit_logs', 'kv'], 'readwrite');
-  const eStore = tx.objectStore('entities');
-  eStore.clear();
-  for (const e of ws.entities) eStore.put(e);
-
-  const pStore = tx.objectStore('photos_meta');
-  pStore.clear();
-  for (const p of Object.values(ws.photos)) {
-    // Les photos binaires lourdes restent dans photo_blobs ; on ne stocke que les métadonnées + mini aperçu SVG
-    const slim: FieldPhoto = p.blobStored && p.dataUrl && p.dataUrl.length > 8000 ? { ...p, dataUrl: undefined } : p;
-    pStore.put(slim);
-  }
-
-  const qStore = tx.objectStore('sync_queue');
-  qStore.clear();
-  for (const q of ws.syncQueue) qStore.put(q);
-
-  const aStore = tx.objectStore('audit_logs');
-  aStore.clear();
-  for (const a of ws.auditLogs.slice(0, 500)) aStore.put(a);
-
-  const kv = tx.objectStore('kv');
+  const pass = encryptionPassphrase?.trim() || '';
   const metaBlob = {
     anomalies: ws.anomalies,
     reserves: ws.reserves,
+    deletedIds: ws.deletedIds || [],
+    dirtyIds: ws.dirtyIds || [],
     lastSyncAt: ws.lastSyncAt,
     hse: ws.hse,
     n1Validations: ws.n1Validations,
@@ -255,10 +301,66 @@ export async function saveWorkspaceNormalized(
     activeLockedPosteId: ws.activeLockedPosteId,
     enforceOnePosteAtATime: ws.enforceOnePosteAtATime,
     offlinePacks: ws.offlinePacks,
+    activePmtilesUrl: ws.activePmtilesUrl || null,
     resourceStats: ws.resourceStats,
   };
-  kv.put(metaBlob, 'meta');
-  kv.put(Boolean(encryptionPassphrase), 'encrypted');
+
+  if (!isIndexedDbAvailable()) {
+    try {
+      const compact = JSON.stringify({ ...ws, photos: stripLargeDataUrls(ws.photos) });
+      if (pass) {
+        const box = await encryptPayloadAesGcm(compact, pass);
+        const wrapped = JSON.stringify({ __enc: true, box });
+        localStorage.setItem(LS_FALLBACK, wrapped);
+        return { engine: 'localStorage (AES-GCM)', bytes: wrapped.length };
+      }
+      localStorage.setItem(LS_FALLBACK, compact);
+      return { engine: 'localStorage', bytes: compact.length };
+    } catch {
+      return { engine: 'mémoire', bytes: 0 };
+    }
+  }
+
+  // Préparer les enregistrements (chiffrés ou en clair) AVANT d'ouvrir la transaction IDB (évite l'auto-commit IDB)
+  const slimPhotos: FieldPhoto[] = Object.values(ws.photos).map((p) =>
+    p.blobStored && p.dataUrl && p.dataUrl.length > 8000 ? { ...p, dataUrl: undefined } : p
+  );
+  const audits = ws.auditLogs.slice(0, 500);
+
+  let saltB64: string | null = null;
+  let entityRows: { id?: string }[] = ws.entities;
+  let photoRows: { id?: string }[] = slimPhotos;
+  let queueRows: { id?: string }[] = ws.syncQueue;
+  let auditRows: { id?: string }[] = audits;
+  let metaRow: unknown = metaBlob;
+
+  if (pass) {
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    saltB64 = bytesToBase64(salt);
+    const key = await deriveAesKey(pass, salt);
+    [entityRows, photoRows, queueRows, auditRows, metaRow] = await Promise.all([
+      Promise.all(ws.entities.map((e) => encryptWithKey(e, key, e.id))),
+      Promise.all(slimPhotos.map((p) => encryptWithKey(p, key, p.id))),
+      Promise.all(ws.syncQueue.map((q) => encryptWithKey(q, key, q.id))),
+      Promise.all(audits.map((a) => encryptWithKey(a, key, a.id))),
+      encryptWithKey(metaBlob, key),
+    ]);
+  }
+
+  const db = await openDb();
+  const tx = db.transaction(['entities', 'photos_meta', 'sync_queue', 'audit_logs', 'kv'], 'readwrite');
+  await Promise.all([
+    syncKeyedStore(tx.objectStore('entities'), entityRows),
+    syncKeyedStore(tx.objectStore('photos_meta'), photoRows),
+    syncKeyedStore(tx.objectStore('sync_queue'), queueRows),
+    syncKeyedStore(tx.objectStore('audit_logs'), auditRows),
+  ]);
+
+  const kv = tx.objectStore('kv');
+  kv.put(metaRow, 'meta');
+  kv.put(Boolean(pass), 'encrypted');
+  if (saltB64) kv.put(saltB64, 'enc_salt');
+  else kv.delete('enc_salt');
   await txDone(tx);
 
   let bytes = 0;
@@ -272,7 +374,7 @@ export async function saveWorkspaceNormalized(
   }
   if (!bytes) bytes = ws.entities.length * 620 + Object.keys(ws.photos).length * 900;
   db.close();
-  return { engine: encryptionPassphrase ? 'IndexedDB v2 (AES-GCM)' : 'IndexedDB v2 (Normalisé)', bytes };
+  return { engine: pass ? 'IndexedDB v2 (AES-GCM 256)' : 'IndexedDB v2 (Normalisé)', bytes };
 }
 
 function stripLargeDataUrls(photos: Record<string, FieldPhoto>): Record<string, FieldPhoto> {
@@ -283,11 +385,25 @@ function stripLargeDataUrls(photos: Record<string, FieldPhoto>): Record<string, 
   return out;
 }
 
-export async function loadWorkspaceNormalized(): Promise<{ data: Partial<WorkspaceState> | null; engine: string }> {
+export async function loadWorkspaceNormalized(
+  encryptionPassphrase?: string
+): Promise<{ data: Partial<WorkspaceState> | null; engine: string; encrypted?: boolean; locked?: boolean }> {
+  const pass = encryptionPassphrase?.trim() || '';
   if (!isIndexedDbAvailable()) {
     try {
       const raw = localStorage.getItem(LS_FALLBACK);
-      return { data: raw ? JSON.parse(raw) : null, engine: 'localStorage' };
+      if (!raw) return { data: null, engine: 'localStorage' };
+      const parsed = JSON.parse(raw) as { __enc?: boolean; box?: AesGcmEnvelope } & Partial<WorkspaceState>;
+      if (parsed.__enc && parsed.box) {
+        if (!pass) return { data: null, engine: 'localStorage (AES-GCM)', encrypted: true, locked: true };
+        try {
+          const plain = await decryptPayloadAesGcm(parsed.box, pass);
+          return { data: JSON.parse(plain) as Partial<WorkspaceState>, engine: 'localStorage (AES-GCM)', encrypted: true, locked: false };
+        } catch {
+          return { data: null, engine: 'localStorage (AES-GCM)', encrypted: true, locked: true };
+        }
+      }
+      return { data: parsed, engine: 'localStorage' };
     } catch {
       return { data: null, engine: 'mémoire' };
     }
@@ -295,26 +411,60 @@ export async function loadWorkspaceNormalized(): Promise<{ data: Partial<Workspa
   try {
     const db = await openDb();
     const tx = db.transaction(['entities', 'photos_meta', 'sync_queue', 'audit_logs', 'kv'], 'readonly');
-    const [entities, photosArr, syncQueue, auditLogs, meta] = await Promise.all([
-      reqPromise<NetworkEntity[]>(tx.objectStore('entities').getAll()),
-      reqPromise<FieldPhoto[]>(tx.objectStore('photos_meta').getAll()),
-      reqPromise<SyncQueueItem[]>(tx.objectStore('sync_queue').getAll()),
-      reqPromise<AuditLogEntry[]>(tx.objectStore('audit_logs').getAll()),
-      reqPromise<Record<string, unknown> | undefined>(tx.objectStore('kv').get('meta')),
+    const kv = tx.objectStore('kv');
+    const [rawEntities, rawPhotos, rawQueue, rawAudits, rawMeta, isEnc, saltB64] = await Promise.all([
+      reqPromise<unknown[]>(tx.objectStore('entities').getAll()),
+      reqPromise<unknown[]>(tx.objectStore('photos_meta').getAll()),
+      reqPromise<unknown[]>(tx.objectStore('sync_queue').getAll()),
+      reqPromise<unknown[]>(tx.objectStore('audit_logs').getAll()),
+      reqPromise<unknown>(kv.get('meta')),
+      reqPromise<boolean | undefined>(kv.get('encrypted')),
+      reqPromise<string | undefined>(kv.get('enc_salt')),
     ]);
     db.close();
-    if (!entities.length && !meta) return { data: null, engine: 'IndexedDB v2 (Normalisé)' };
+
+    if (!rawEntities.length && !rawMeta) return { data: null, engine: 'IndexedDB v2 (Normalisé)' };
+
+    let entities = rawEntities as NetworkEntity[];
+    let photosArr = rawPhotos as FieldPhoto[];
+    let syncQueue = rawQueue as SyncQueueItem[];
+    let auditLogs = rawAudits as AuditLogEntry[];
+    let meta = (rawMeta || {}) as Record<string, unknown>;
+
+    const hasEnc = Boolean(isEnc && saltB64 && (isEncryptedRecord(rawMeta) || rawEntities.some(isEncryptedRecord)));
+    if (hasEnc) {
+      if (!pass) {
+        return { data: null, engine: 'IndexedDB v2 (AES-GCM 256)', encrypted: true, locked: true };
+      }
+      try {
+        const key = await deriveAesKey(pass, base64ToBytes(saltB64!));
+        const unwrap = async <T,>(arr: unknown[]): Promise<T[]> =>
+          Promise.all(arr.map((item) => (isEncryptedRecord(item) ? decryptWithKey<T>(item, key) : Promise.resolve(item as T))));
+        [entities, photosArr, syncQueue, auditLogs] = await Promise.all([
+          unwrap<NetworkEntity>(rawEntities),
+          unwrap<FieldPhoto>(rawPhotos),
+          unwrap<SyncQueueItem>(rawQueue),
+          unwrap<AuditLogEntry>(rawAudits),
+        ]);
+        meta = isEncryptedRecord(rawMeta) ? await decryptWithKey<Record<string, unknown>>(rawMeta, key) : meta;
+      } catch {
+        return { data: null, engine: 'IndexedDB v2 (AES-GCM 256)', encrypted: true, locked: true };
+      }
+    }
+
     const photos: Record<string, FieldPhoto> = {};
     for (const p of photosArr) photos[p.id] = p;
     return {
       data: {
-        ...(meta || {}),
+        ...meta,
         entities,
         photos,
         syncQueue,
         auditLogs,
       } as Partial<WorkspaceState>,
-      engine: 'IndexedDB v2 (Normalisé)',
+      engine: hasEnc ? 'IndexedDB v2 (AES-GCM 256)' : 'IndexedDB v2 (Normalisé)',
+      encrypted: hasEnc,
+      locked: false,
     };
   } catch {
     return { data: null, engine: 'mémoire' };
@@ -349,7 +499,16 @@ export async function countCachedTiles(): Promise<number> {
   return n;
 }
 
-// Effacement complet à distance (MDM / clôture M13 §6.4)
+function deleteIdbDatabase(name: string): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const req = indexedDB.deleteDatabase(name);
+    req.onsuccess = () => resolve();
+    req.onerror = () => resolve();
+    req.onblocked = () => resolve();
+  });
+}
+
+// Effacement complet à distance (MDM / clôture M13 §6.4 — v1 + v2 + caches SW + stockage natif)
 export async function wipeAllLocalData(): Promise<void> {
   if (typeof localStorage !== 'undefined') {
     localStorage.removeItem(LS_FALLBACK);
@@ -357,11 +516,19 @@ export async function wipeAllLocalData(): Promise<void> {
     localStorage.removeItem('rgcs_session_v2');
   }
   if (isIndexedDbAvailable()) {
-    await new Promise<void>((resolve) => {
-      const req = indexedDB.deleteDatabase(DB_NAME);
-      req.onsuccess = () => resolve();
-      req.onerror = () => resolve();
-      req.onblocked = () => resolve();
-    });
+    await Promise.all([deleteIdbDatabase(DB_NAME), deleteIdbDatabase(LEGACY_DB_NAME)]);
   }
+  if (typeof caches !== 'undefined') {
+    try {
+      const keys = await caches.keys();
+      await Promise.all(keys.map((k) => caches.delete(k)));
+    } catch { /* ignore */ }
+  }
+  if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+    try {
+      const reg = await navigator.serviceWorker.getRegistration();
+      reg?.active?.postMessage({ type: 'WIPE_CACHES' });
+    } catch { /* ignore */ }
+  }
+  await clearNativeAppStorage().catch(() => false);
 }

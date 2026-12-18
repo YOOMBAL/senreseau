@@ -44,12 +44,18 @@ services:
     working_dir: /app
     command: ["node", "server/index.mjs"]
     environment:
+      NODE_ENV: "production"
       PORT: "8787"
       HOST: "0.0.0.0"
       DATABASE_URL: postgres://rgcs_admin:${POSTGRES_PASSWORD:-change_me_in_prod}@postgis:5432/rgcs
       S3_ENDPOINT: http://minio:9000
+      S3_BUCKET: ${S3_BUCKET:-rgcs-photos}
+      S3_FORCE_PATH_STYLE: "true"
       RGCS_JWT_SECRET: ${RGCS_JWT_SECRET:?Set RGCS_JWT_SECRET in .env}
       RGCS_ALLOW_DEMO_USERS: "false"
+      RGCS_ALLOW_ARCGIS_MOCK: "false"
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-https://rgcs.senelec.sn,https://localhost,capacitor://localhost}
+      ARCGIS_ALLOWED_HOSTS: ${ARCGIS_ALLOWED_HOSTS:-sig.senelec.sn,arcgis.com,services.arcgis.com}
     volumes:
       - .:/app
     depends_on:

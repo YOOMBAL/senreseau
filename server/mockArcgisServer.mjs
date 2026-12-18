@@ -61,8 +61,17 @@ export function createMockArcGisServer(opts = {}) {
         syncEnabled: true,
         layers: [
           { id: 0, name: 'Postes_HTA_BT', geometryType: 'esriGeometryPoint' },
+          { id: 1, name: 'Transformateurs', geometryType: 'esriGeometryPoint' },
+          { id: 2, name: 'Tableaux_BT', geometryType: 'esriGeometryPoint' },
+          { id: 3, name: 'Departs_BT', geometryType: 'esriGeometryPolyline' },
           { id: 4, name: 'Troncons_BT', geometryType: 'esriGeometryPolyline' },
+          { id: 5, name: 'Supports_Niches', geometryType: 'esriGeometryPoint' },
+          { id: 6, name: 'Coffrets', geometryType: 'esriGeometryPoint' },
+          { id: 7, name: 'Branchements', geometryType: 'esriGeometryPolyline' },
+          { id: 8, name: 'PDL', geometryType: 'esriGeometryPoint' },
           { id: 9, name: 'Compteurs', geometryType: 'esriGeometryPoint' },
+          { id: 10, name: 'Eclairage_Public', geometryType: 'esriGeometryPoint' },
+          { id: 11, name: 'Sources_Isolees', geometryType: 'esriGeometryPoint' },
         ],
       });
     }

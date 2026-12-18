@@ -53,7 +53,7 @@ export interface FieldMapProps {
   onMapClick: (lat: number, lon: number, snappedToId?: string) => void;
   onFinishDraft: () => void;
   onCancelCapture: () => void;
-  onSplitTroncon?: (tronconId: string) => void;
+  onSplitTroncon?: (tronconId: string, splitLat?: number, splitLon?: number) => void;
   onOpenOfflineTiles: () => void;
   isOnline: boolean;
   sunlightMode: boolean;
@@ -142,6 +142,7 @@ export function FieldMap(props: FieldMapProps) {
   const [presetId, setPresetId] = useState(() => mapViewRef.current?.presetId || 'dakar_medina');
   const [snapEnabled, setSnapEnabled] = useState(true);
   const [gpsStreaming, setGpsStreaming] = useState(false);
+  const [splitTargetId, setSplitTargetId] = useState<string | null>(null);
   const [showLayers, setShowLayers] = useState(false);
   const [layerVis, setLayerVis] = useState({ lines: true, points: true, meters: true, anomalies: true });
   const [zoom, setZoom] = useState(() => mapViewRef.current?.zoom || 16);
@@ -447,13 +448,22 @@ export function FieldMap(props: FieldMapProps) {
     set('rgcs-gps', geoData.gps);
   }, [geoData, engine]);
 
-  // Click capture mode awareness for MapLibre (update via ref!)
+  // Click capture / split mode awareness for MapLibre (update via ref!)
   const captureRef = useRef(captureMode);
   captureRef.current = captureMode;
+  const splitTargetRef = useRef<string | null>(splitTargetId);
+  splitTargetRef.current = splitTargetId;
+  const splitCbRef = useRef(onSplitTroncon);
+  splitCbRef.current = onSplitTroncon;
   useEffect(() => {
     const map = mlMapRef.current;
     if (!map || engine !== 'maplibre') return;
     const handler = (ev: maplibregl.MapMouseEvent) => {
+      if (splitTargetRef.current && splitCbRef.current) {
+        splitCbRef.current(splitTargetRef.current, ev.lngLat.lat, ev.lngLat.lng);
+        setSplitTargetId(null);
+        return;
+      }
       if (captureRef.current) {
         handleRawClick(ev.lngLat.lat, ev.lngLat.lng);
         return;
@@ -501,6 +511,11 @@ export function FieldMap(props: FieldMapProps) {
     const grp = L.layerGroup().addTo(map);
     lfLayerGroupRef.current = grp;
     map.on('click', (ev: L.LeafletMouseEvent) => {
+      if (splitTargetRef.current && splitCbRef.current) {
+        splitCbRef.current(splitTargetRef.current, ev.latlng.lat, ev.latlng.lng);
+        setSplitTargetId(null);
+        return;
+      }
       if (captureRef.current) handleRawClick(ev.latlng.lat, ev.latlng.lng);
     });
     const ro = new ResizeObserver(() => map.invalidateSize());
@@ -561,7 +576,13 @@ export function FieldMap(props: FieldMapProps) {
   const selectedEntity = useMemo(() => entities.find((e) => e.id === selectedEntityId) || null, [entities, selectedEntityId]);
 
   return (
-    <div className="relative w-full h-full bg-slate-200 overflow-hidden">
+    <div className={`relative w-full h-full bg-slate-200 overflow-hidden ${captureMode || splitTargetId ? 'rgcs-capture-cursor' : ''}`}>
+      {splitTargetId && (
+        <div className="absolute bottom-14 left-1/2 -translate-x-1/2 z-20 px-4 py-2 rounded-xl bg-amber-600 text-white text-xs font-extrabold shadow-xl flex items-center gap-3">
+          <span>Cliquez sur la carte à l’endroit où scinder {splitTargetId}</span>
+          <button type="button" onClick={() => setSplitTargetId(null)} className="px-2 py-0.5 rounded bg-amber-900/50 hover:bg-amber-900">Annuler</button>
+        </div>
+      )}
       <div ref={containerRef} className="w-full h-full" />
 
       {/* Barre d'outils carte (haut gauche) */}
@@ -627,10 +648,10 @@ export function FieldMap(props: FieldMapProps) {
         {selectedEntity?.type === 'TRONCON_BT' && onSplitTroncon && (
           <button
             type="button"
-            onClick={() => onSplitTroncon(selectedEntity.id)}
-            className="px-2.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-white shadow text-xs font-bold flex items-center gap-1"
+            onClick={() => setSplitTargetId((cur) => (cur === selectedEntity.id ? null : selectedEntity.id))}
+            className={`px-2.5 py-1.5 rounded-lg text-white shadow text-xs font-bold flex items-center gap-1 ${splitTargetId === selectedEntity.id ? 'bg-red-600 hover:bg-red-700' : 'bg-amber-500 hover:bg-amber-600'}`}
           >
-            <Scissors className="w-3.5 h-3.5" /> Scinder tronçon
+            <Scissors className="w-3.5 h-3.5" /> {splitTargetId === selectedEntity.id ? 'Annuler scission' : 'Scinder tronçon'}
           </button>
         )}
 

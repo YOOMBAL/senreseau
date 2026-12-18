@@ -381,6 +381,7 @@ export interface OfflineTilePack {
   tileCount: number;
   sizeBytes: number;
   format: 'MBTILES' | 'PMTILES' | 'IDB_CACHE';
+  url?: string;
   createdAt: string;
 }
 
@@ -390,6 +391,8 @@ export interface WorkspaceState {
   anomalies: AnomalyRecord[];
   reserves: ReserveRecord[];
   syncQueue: SyncQueueItem[];
+  deletedIds?: string[]; // File persistée des suppressions en cascade avant synchro
+  dirtyIds?: string[]; // IDs d'entités modifiées depuis la dernière synchro (delta sync)
   lastSyncAt: string | null;
   hse: HseState;
   n1Validations: Record<string, N1PosteValidation>; // Keyed by POSTE ID (and migrated cleanly)
@@ -402,6 +405,7 @@ export interface WorkspaceState {
   activeLockedPosteId: string | null; // "un poste à la fois"
   enforceOnePosteAtATime: boolean;
   offlinePacks: OfflineTilePack[];
+  activePmtilesUrl?: string | null;
   resourceStats: ResourceStats;
 }
 

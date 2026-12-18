@@ -64,9 +64,11 @@ export async function watchRealGnss(
 ): Promise<() => void> {
   if (isNativeAndroid()) {
     try {
+      let lastNmeaAt = 0;
       const rem1 = await NmeaGnss.addListener('nmea', ({ sentence }) => {
         const fix: NmeaFix | null = parseNmeaSentence(sentence);
         if (fix && fix.validChecksum && fix.lat !== undefined && fix.lon !== undefined && (fix.fixQuality ?? 0) > 0) {
+          lastNmeaAt = Date.now();
           onReading({
             lat: fix.lat,
             lon: fix.lon,
@@ -81,9 +83,24 @@ export async function watchRealGnss(
           });
         }
       });
+      // Repli LocationListener si aucune trame NMEA valide n'est reçue depuis > 5 s
+      const rem2 = await NmeaGnss.addListener('location', (loc) => {
+        if (Date.now() - lastNmeaAt <= 5000) return;
+        if (typeof loc.lat === 'number' && typeof loc.lon === 'number') {
+          onReading({
+            lat: Number(loc.lat.toFixed(7)),
+            lon: Number(loc.lon.toFixed(7)),
+            precisionM: Number((loc.accuracyM || 5).toFixed(1)),
+            altitudeM: loc.altitudeM ?? null,
+            source: 'GEOLOCATION',
+            timestampIso: new Date().toISOString(),
+          });
+        }
+      });
       await NmeaGnss.startListening();
       return () => {
         rem1.remove();
+        rem2.remove();
         NmeaGnss.stopListening().catch(() => {});
       };
     } catch (e) {
@@ -168,6 +185,16 @@ export async function lockNativeDevice(): Promise<boolean> {
   if (!isNativeAndroid()) return false;
   try {
     await MdmPolicy.lockDevice();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function clearNativeAppStorage(): Promise<boolean> {
+  if (!isNativeAndroid()) return false;
+  try {
+    await MdmPolicy.clearAppStorage();
     return true;
   } catch {
     return false;

@@ -5,11 +5,21 @@ import {
   addArcGisAttachment,
   applyArcGisEdits,
   createArcGisReplica,
+  exchangeArcGisOAuthToken,
   fetchArcGisLayerSchema,
   fetchArcGisServiceInfo,
   queryArcGisLayerAll,
 } from './arcgisSync.mjs';
-import { findPhoneInObject, hasAnyRole, signJwt, verifyJwt, verifyPassword } from './auth.mjs';
+import {
+  assertProductionAuthConfig,
+  findPhoneInObject,
+  hasAnyRole,
+  isSafeExternalUrl,
+  signJwt,
+  VALID_AUTH_ROLES,
+  verifyJwt,
+  verifyPassword,
+} from './auth.mjs';
 import { RgcsDatabase } from './db.mjs';
 import { buildSerializedBloomFilter } from './dedup.mjs';
 import {
@@ -44,27 +54,69 @@ function readBody(req, maxBytes = 25 * 1024 * 1024) {
   });
 }
 
-function sendJson(res, data, status = 200) {
+function buildCorsHeaders(req) {
+  const allowedCsv = process.env.ALLOWED_ORIGINS || '';
+  const origin = req?.headers?.origin || '';
+  const headers = {
+    'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'strict-origin-when-cross-origin',
+  };
+  if (!allowedCsv.trim()) {
+    headers['Access-Control-Allow-Origin'] = process.env.NODE_ENV === 'production' ? (origin && origin === process.env.PUBLIC_ORIGIN ? origin : 'null') : '*';
+  } else {
+    const allowed = allowedCsv.split(',').map((s) => s.trim()).filter(Boolean);
+    if (origin && allowed.includes(origin)) {
+      headers['Access-Control-Allow-Origin'] = origin;
+      headers.Vary = 'Origin';
+    }
+  }
+  return headers;
+}
+
+function sendJsonWithReq(res, data, status = 200, req = null) {
   const payload = JSON.stringify(data);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Headers': 'Authorization, Content-Type',
-    'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+    ...buildCorsHeaders(req),
   });
   res.end(payload);
 }
 
 export function createApiServer(opts = {}) {
+  assertProductionAuthConfig();
   const dataDir = opts.dataDir || path.join(__dirname, 'data');
   const dbPath = opts.dbPath || path.join(dataDir, 'rgcs.sqlite');
   const db = new RgcsDatabase(dbPath);
   const store = new PhotoObjectStore(opts.photosDir || path.join(dataDir, 'photos'));
 
-  // Optionnel : serveur ArcGIS mock embarqué pour démonstration locale (/api/arcgis/mock-url)
+  // Révocation JWT en mémoire (par jti jusqu'à expiration)
+  const revokedJtis = new Map();
+  // Limitation de débit sur /api/auth/login (fenêtre glissante 15 min)
+  const loginAttempts = new Map();
+  const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+  const checkLoginRateLimit = (key) => {
+    const maxAttempts = Math.max(1, Number(process.env.RGCS_LOGIN_MAX_ATTEMPTS || opts.loginMaxAttempts || 30));
+    const now = Date.now();
+    const list = (loginAttempts.get(key) || []).filter((ts) => now - ts < LOGIN_WINDOW_MS);
+    if (list.length >= maxAttempts) {
+      const retryAfterSec = Math.max(1, Math.ceil((LOGIN_WINDOW_MS - (now - list[0])) / 1000));
+      return { allowed: false, retryAfterSec };
+    }
+    list.push(now);
+    loginAttempts.set(key, list);
+    return { allowed: true };
+  };
+
+  const allowPrivateProxy = Boolean(opts.allowPrivateArcGisProxy && process.env.NODE_ENV !== 'production');
   let mockArcgis = null;
   let mockArcgisUrl = null;
+  const isMockArcGisAllowed = () => process.env.NODE_ENV !== 'production' || process.env.RGCS_ALLOW_ARCGIS_MOCK === 'true';
   const ensureMockArcgis = async () => {
+    if (!isMockArcGisAllowed()) {
+      throw new Error('Serveur ArcGIS mock désactivé en production.');
+    }
     if (mockArcgisUrl) return mockArcgisUrl;
     mockArcgis = createMockArcGisServer({ maxRecordCount: 2 });
     await new Promise((r) => mockArcgis.server.listen(0, '127.0.0.1', r));
@@ -79,18 +131,20 @@ export function createApiServer(opts = {}) {
     if (!token) return null;
     const payload = verifyJwt(token);
     if (!payload?.sub) return null;
+    if (payload.jti) {
+      const exp = revokedJtis.get(payload.jti);
+      if (exp && exp * 1000 > Date.now()) return null;
+      if (exp) revokedJtis.delete(payload.jti);
+    }
     const user = db.getUser(payload.sub);
     if (!user || user.revoked) return null;
-    return user;
+    return { ...user, _jwtPayload: payload };
   };
 
   const server = http.createServer(async (req, res) => {
+    const sendJson = (r, data, status = 200) => sendJsonWithReq(r, data, status, req);
     if (req.method === 'OPTIONS') {
-      res.writeHead(204, {
-        'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Headers': 'Authorization, Content-Type',
-        'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-      });
+      res.writeHead(204, buildCorsHeaders(req));
       return res.end();
     }
 
@@ -112,9 +166,16 @@ export function createApiServer(opts = {}) {
 
       if (pathname === '/api/auth/login' && req.method === 'POST') {
         const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
-        const user = db.getUser(String(body.username || '').trim());
+        const uname = String(body.username || '').trim();
+        const ip = String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'local').split(',')[0].trim();
+        const rl = checkLoginRateLimit(`${ip}:${uname.toLowerCase()}`);
+        if (!rl.allowed) {
+          res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8', 'Retry-After': String(rl.retryAfterSec), ...buildCorsHeaders(req) });
+          return res.end(JSON.stringify({ error: `Trop de tentatives de connexion. Réessayez dans ${rl.retryAfterSec} s.` }));
+        }
+        const user = db.getUser(uname);
         if (!user || user.revoked || !verifyPassword(body.password || '', user.passwordHash)) {
-          return sendJson(res, { error: 'Identifiants invalides ou compte révoqué.' }, 401);
+          return sendJson(res, { error: 'Identifiants invalides ou compte révoqué.' }, 401, req);
         }
         const token = signJwt({ sub: user.username, role: user.role, delegation: user.delegation });
         db.appendAudit({
@@ -169,9 +230,46 @@ export function createApiServer(opts = {}) {
         return sendJson(res, { charterAccepted: true, charterAcceptedAt: at });
       }
 
+      if (pathname === '/api/auth/logout' && req.method === 'POST') {
+        if (user._jwtPayload?.jti && user._jwtPayload?.exp) {
+          revokedJtis.set(user._jwtPayload.jti, user._jwtPayload.exp);
+        }
+        db.appendAudit({
+          actor: user.username,
+          role: user.role,
+          action: 'LOGOUT',
+          targetType: 'SESSION',
+          targetId: user.username,
+          summary: 'Déconnexion et révocation du jeton JWT courant.',
+        });
+        return sendJson(res, { ok: true }, 200, req);
+      }
+
       if (pathname === '/api/auth/users' && req.method === 'GET') {
-        if (!hasAnyRole(user, ['ADMIN_SIG'])) return sendJson(res, { error: 'Accès réservé ADMIN_SIG.' }, 403);
-        return sendJson(res, { users: db.listUsers() });
+        if (!hasAnyRole(user, ['ADMIN_SIG'])) return sendJson(res, { error: 'Accès réservé ADMIN_SIG.' }, 403, req);
+        return sendJson(res, { users: db.listUsers() }, 200, req);
+      }
+
+      if (pathname === '/api/auth/users' && req.method === 'POST') {
+        if (!hasAnyRole(user, ['ADMIN_SIG'])) return sendJson(res, { error: 'Accès réservé ADMIN_SIG.' }, 403, req);
+        const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+        if (!VALID_AUTH_ROLES.includes(body.role)) {
+          return sendJson(res, { error: `Rôle invalide. Valeurs autorisées : ${VALID_AUTH_ROLES.join(', ')}.` }, 400, req);
+        }
+        try {
+          const created = db.createUser(body);
+          db.appendAudit({
+            actor: user.username,
+            role: user.role,
+            action: 'USER_CREATED',
+            targetType: 'USER',
+            targetId: created.username,
+            summary: `Création du compte nominatif ${created.username} (${created.role}, ${created.delegation}).`,
+          });
+          return sendJson(res, { user: created }, 201, req);
+        } catch (err) {
+          return sendJson(res, { error: err.message }, 409, req);
+        }
       }
 
       if (pathname === '/api/auth/revoke' && req.method === 'POST') {
@@ -238,6 +336,9 @@ export function createApiServer(opts = {}) {
         if (body.n1Validations && typeof body.n1Validations === 'object' && hasAnyRole(user, N1_ROLES)) {
           for (const v of Object.values(body.n1Validations)) db.setN1Validation(v);
         }
+        if (body.qualityConfig && typeof body.qualityConfig === 'object' && hasAnyRole(user, N1_ROLES)) {
+          db.setKv('qualityConfig', body.qualityConfig);
+        }
 
         if (accepted > 0 || deletes.length > 0) {
           db.appendAudit({
@@ -277,7 +378,7 @@ export function createApiServer(opts = {}) {
       if (photoMatch && req.method === 'GET') {
         const item = await store.get(decodeURIComponent(photoMatch[1]));
         if (!item) return sendJson(res, { error: 'Photo introuvable.' }, 404);
-        res.writeHead(200, { 'Content-Type': item.mimeType, 'Access-Control-Allow-Origin': '*' });
+        res.writeHead(200, { 'Content-Type': item.mimeType, ...buildCorsHeaders(req) });
         return res.end(item.buffer);
       }
 
@@ -360,8 +461,9 @@ export function createApiServer(opts = {}) {
 
       // Audit trail (hash-chained verification)
       if (pathname === '/api/audit' && req.method === 'GET') {
-        if (!hasAnyRole(user, EXPORT_ROLES)) return sendJson(res, { error: 'Accès audit réservé.' }, 403);
-        return sendJson(res, db.getAuditLogs(Number(url.searchParams.get('limit') || 200)));
+        if (!hasAnyRole(user, EXPORT_ROLES)) return sendJson(res, { error: 'Accès audit réservé.' }, 403, req);
+        const limit = Math.min(5000, Math.max(1, Number(url.searchParams.get('limit') || 200)));
+        return sendJson(res, db.getAuditLogs(limit), 200, req);
       }
 
       // MDM remote wipe
@@ -399,7 +501,7 @@ export function createApiServer(opts = {}) {
         res.writeHead(200, {
           'Content-Type': 'application/geopackage+sqlite3',
           'Content-Disposition': `attachment; filename="RGCS_Senelec_${crs.replace(':', '')}.gpkg"`,
-          'Access-Control-Allow-Origin': '*',
+          ...buildCorsHeaders(req),
         });
         return res.end(buf);
       }
@@ -413,7 +515,7 @@ export function createApiServer(opts = {}) {
         res.writeHead(200, {
           'Content-Type': 'application/zip',
           'Content-Disposition': 'attachment; filename="RGCS_Senelec.gdb.zip"',
-          'Access-Control-Allow-Origin': '*',
+          ...buildCorsHeaders(req),
         });
         return res.end(result.buffer);
       }
@@ -439,34 +541,65 @@ export function createApiServer(opts = {}) {
       const ogcMatch = pathname.match(/^\/api\/ogc\/collections\/([^/]+)\/items$/);
       if (ogcMatch && req.method === 'GET') {
         const type = decodeURIComponent(ogcMatch[1]);
-        const limit = Number(url.searchParams.get('limit') || 500);
+        const limit = Math.min(5000, Math.max(1, Number(url.searchParams.get('limit') || 500)));
         const entities = db.listEntities({ type, limit });
-        return sendJson(res, { ...entitiesToGeoJsonServer(entities, 'EPSG:4326'), numberReturned: entities.length });
+        return sendJson(res, { ...entitiesToGeoJsonServer(entities, 'EPSG:4326'), numberReturned: entities.length }, 200, req);
       }
 
-      // Offline MBTiles pack generator
+      // Offline MBTiles pack generator (conteneur SQLite MBTiles 1.3)
       if (pathname === '/api/tiles/mbtiles' && req.method === 'POST') {
         const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
         const bounds = Array.isArray(body.bounds) && body.bounds.length === 4 ? body.bounds : [-17.52, 14.64, -17.38, 14.79];
         const buf = buildMbTilesBuffer({ name: body.name || 'RGCS_Pack', bounds, minZoom: body.minZoom || 12, maxZoom: body.maxZoom || 16 });
         res.writeHead(200, {
-          'Content-Type': 'application/vnd.mapbox-vector-tile',
+          'Content-Type': 'application/vnd.sqlite3',
           'Content-Disposition': `attachment; filename="${String(body.name || 'rgcs_pack').replace(/[^A-Za-z0-9_-]/g, '_')}.mbtiles"`,
-          'Access-Control-Allow-Origin': '*',
+          ...buildCorsHeaders(req),
         });
         return res.end(buf);
       }
 
-      // ArcGIS REST Server-Side Proxy (real HTTP calls to Esri or embedded mock)
+      // ArcGIS OAuth2 PKCE token exchange / refresh (avec protection SSRF)
+      if (pathname === '/api/arcgis/oauth/exchange' && req.method === 'POST') {
+        if (!hasAnyRole(user, EXPORT_ROLES)) return sendJson(res, { error: 'Connecteur ArcGIS réservé.' }, 403, req);
+        const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+        const portalUrl = body.useLocalMock && isMockArcGisAllowed()
+          ? (await ensureMockArcgis()).replace(/\/FeatureServer$/, '')
+          : body.portalUrl;
+        if (!portalUrl) return sendJson(res, { error: 'portalUrl requis.' }, 400, req);
+        if (!body.useLocalMock && !allowPrivateProxy) {
+          const check = isSafeExternalUrl(portalUrl);
+          if (!check.ok) return sendJson(res, { error: check.reason }, 403, req);
+        }
+        const tok = await exchangeArcGisOAuthToken({
+          portalUrl,
+          clientId: body.clientId,
+          code: body.code,
+          redirectUri: body.redirectUri,
+          codeVerifier: body.codeVerifier,
+          refreshToken: body.refreshToken,
+        });
+        return sendJson(res, tok, 200, req);
+      }
+
+      // ArcGIS REST Server-Side Proxy (real HTTP calls to Esri or embedded mock, SSRF-protected)
       if (pathname === '/api/arcgis/mock-url' && req.method === 'GET') {
+        if (!isMockArcGisAllowed()) return sendJson(res, { error: 'Serveur mock désactivé en production.' }, 403, req);
         const u = await ensureMockArcgis();
-        return sendJson(res, { url: u });
+        return sendJson(res, { url: u }, 200, req);
       }
       if (pathname.startsWith('/api/arcgis/proxy/') && req.method === 'POST') {
-        if (!hasAnyRole(user, EXPORT_ROLES)) return sendJson(res, { error: 'Connecteur ArcGIS réservé.' }, 403);
+        if (!hasAnyRole(user, EXPORT_ROLES)) return sendJson(res, { error: 'Connecteur ArcGIS réservé.' }, 403, req);
         const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+        if (body.useLocalMock && !isMockArcGisAllowed()) {
+          return sendJson(res, { error: 'Serveur mock désactivé en production.' }, 403, req);
+        }
         const targetUrl = body.useLocalMock ? await ensureMockArcgis() : body.featureServerUrl;
-        if (!targetUrl) return sendJson(res, { error: 'featureServerUrl requis.' }, 400);
+        if (!targetUrl) return sendJson(res, { error: 'featureServerUrl requis.' }, 400, req);
+        if (!body.useLocalMock && !allowPrivateProxy) {
+          const check = isSafeExternalUrl(targetUrl);
+          if (!check.ok) return sendJson(res, { error: check.reason }, 403, req);
+        }
 
         const op = pathname.replace('/api/arcgis/proxy/', '');
         if (op === 'test') return sendJson(res, await fetchArcGisServiceInfo(targetUrl, body.token));

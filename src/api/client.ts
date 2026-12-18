@@ -1,7 +1,9 @@
 import type { SerializedBloomFilter } from '../domain/bloomFilter';
 import type {
   AuditLogEntry,
+  AuthRole,
   CrsCode,
+  DelegationCode,
   NetworkEntity,
   N1PosteValidation,
   PosteReceptionRecord,
@@ -10,8 +12,30 @@ import type {
 } from '../domain/types';
 
 /* ============================================================================
- * Client HTTP API backend (URLs relatives /api/... proxifiées par Vite)
+ * Client HTTP API backend
+ * - Web : URLs relatives /api/... (proxifiées par Vite ou reverse proxy)
+ * - Android natif (Capacitor) : surcharge dynamique via setApiBaseUrl() (MDM
+ *   MdmPolicy.getManagedConfig) ou VITE_API_BASE_URL
  * ========================================================================== */
+
+let runtimeApiBaseUrl = '';
+
+export function setApiBaseUrl(url: string): void {
+  runtimeApiBaseUrl = String(url || '').trim().replace(/\/+$/, '');
+}
+
+export function getApiBaseUrl(): string {
+  if (runtimeApiBaseUrl) return runtimeApiBaseUrl;
+  const envUrl = (import.meta as unknown as { env?: Record<string, string | undefined> })?.env?.VITE_API_BASE_URL;
+  return envUrl ? String(envUrl).trim().replace(/\/+$/, '') : '';
+}
+
+export function resolveApiUrl(path: string): string {
+  if (/^https?:\/\//i.test(path)) return path;
+  const base = getApiBaseUrl();
+  const normalized = path.startsWith('/') ? path : `/${path}`;
+  return base ? `${base}${normalized}` : normalized;
+}
 
 async function apiFetch<T>(
   path: string,
@@ -20,7 +44,7 @@ async function apiFetch<T>(
   const headers: Record<string, string> = {};
   if (opts.token) headers.Authorization = `Bearer ${opts.token}`;
   if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
-  const res = await fetch(path, {
+  const res = await fetch(resolveApiUrl(path), {
     method: opts.method || 'GET',
     headers,
     body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
@@ -48,6 +72,9 @@ export const apiClient = {
       body: { username, password, deviceId },
     }),
 
+  logout: (token: string) =>
+    apiFetch<{ ok: boolean }>('/api/auth/logout', { method: 'POST', token }),
+
   acceptCharter: (token: string) =>
     apiFetch<{ charterAccepted: boolean; charterAcceptedAt: string }>('/api/auth/charter', {
       method: 'POST',
@@ -56,6 +83,16 @@ export const apiClient = {
 
   listUsers: (token: string) =>
     apiFetch<{ users: (Omit<UserSession, 'token' | 'mode' | 'deviceId'> & { revoked: boolean })[] }>('/api/auth/users', { token }),
+
+  createUser: (
+    token: string,
+    body: { username: string; fullName: string; role: AuthRole; delegation: DelegationCode | 'ALL'; equipeCode?: string; password: string }
+  ) =>
+    apiFetch<{ user: Omit<UserSession, 'token' | 'mode' | 'deviceId'> & { revoked: boolean } }>('/api/auth/users', {
+      method: 'POST',
+      token,
+      body,
+    }),
 
   revokeUser: (token: string, username: string, revoked = true) =>
     apiFetch<{ ok: boolean }>('/api/auth/revoke', { method: 'POST', token, body: { username, revoked } }),
@@ -75,6 +112,14 @@ export const apiClient = {
     token: string,
     body: { id: string; fileName: string; mimeType: string; dataBase64: string; capturedAt: string; lat?: number; lon?: number }
   ) => apiFetch<{ id: string; remoteUrl: string; sizeBytes: number }>('/api/photos', { method: 'POST', token, body }),
+
+  async fetchPhotoBlob(token: string, remoteUrl: string): Promise<Blob> {
+    const res = await fetch(resolveApiUrl(remoteUrl), {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.blob();
+  },
 
   validateN1: (token: string, validation: N1PosteValidation) =>
     apiFetch<N1PosteValidation>('/api/n1/validate', { method: 'POST', token, body: validation }),
@@ -110,7 +155,7 @@ export const apiClient = {
     apiFetch<{ ok: boolean }>('/api/mdm/ack-wipe', { method: 'POST', token, body: { deviceId } }),
 
   async downloadGeoPackage(token: string, crs: CrsCode = 'EPSG:4326', delegation = 'ALL'): Promise<Blob> {
-    const res = await fetch(`/api/exports/gpkg?crs=${encodeURIComponent(crs)}&delegation=${encodeURIComponent(delegation)}`, {
+    const res = await fetch(resolveApiUrl(`/api/exports/gpkg?crs=${encodeURIComponent(crs)}&delegation=${encodeURIComponent(delegation)}`), {
       headers: { Authorization: `Bearer ${token}` },
     });
     if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `HTTP ${res.status}`);
@@ -118,7 +163,7 @@ export const apiClient = {
   },
 
   async downloadFileGdb(token: string, crs: CrsCode = 'EPSG:4326'): Promise<Blob> {
-    const res = await fetch(`/api/exports/gdb?crs=${encodeURIComponent(crs)}`, {
+    const res = await fetch(resolveApiUrl(`/api/exports/gdb?crs=${encodeURIComponent(crs)}`), {
       headers: { Authorization: `Bearer ${token}` },
     });
     if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `HTTP ${res.status}`);
@@ -126,7 +171,7 @@ export const apiClient = {
   },
 
   async downloadMbTiles(token: string, name: string, bounds: [number, number, number, number], minZoom: number, maxZoom: number): Promise<Blob> {
-    const res = await fetch('/api/tiles/mbtiles', {
+    const res = await fetch(resolveApiUrl('/api/tiles/mbtiles'), {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ name, bounds, minZoom, maxZoom }),
@@ -136,6 +181,15 @@ export const apiClient = {
   },
 
   arcgisMockUrl: (token: string) => apiFetch<{ url: string }>('/api/arcgis/mock-url', { token }),
+  arcgisOAuthExchange: (
+    token: string,
+    body: { portalUrl?: string; clientId: string; code?: string; redirectUri?: string; codeVerifier?: string; refreshToken?: string; useLocalMock?: boolean }
+  ) =>
+    apiFetch<{ access_token: string; refresh_token?: string; expires_in?: number }>('/api/arcgis/oauth/exchange', {
+      method: 'POST',
+      token,
+      body,
+    }),
   arcgisProxy: <T>(token: string, op: 'test' | 'schema' | 'pull' | 'push' | 'attachment' | 'replica', body: Record<string, unknown>) =>
     apiFetch<T>(`/api/arcgis/proxy/${op}`, { method: 'POST', token, body }),
 

@@ -133,16 +133,35 @@ export class RgcsDatabase {
   }
 
   _seedDemoUsers() {
-    if (process.env.RGCS_ALLOW_DEMO_USERS === 'false') return;
+    if (process.env.NODE_ENV === 'production' || process.env.RGCS_ALLOW_DEMO_USERS === 'false') return;
     const count = this.db.prepare('SELECT COUNT(*) as c FROM users').get().c;
     if (count > 0) return;
+    const seed = getDemoUsersSeed();
+    if (!seed.length) return;
     const now = new Date().toISOString();
     const ins = this.db.prepare(
       'INSERT INTO users (username, full_name, role, delegation, equipe_code, password_hash, charter_accepted, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?)'
     );
-    for (const u of getDemoUsersSeed()) {
+    for (const u of seed) {
       ins.run(u.username, u.fullName, u.role, u.delegation, u.equipeCode, hashPassword(u.password), now);
     }
+  }
+
+  createUser({ username, fullName, role, delegation = 'Dakar', equipeCode = null, password }) {
+    const clean = String(username || '').trim();
+    if (!clean || !password || String(password).length < 8) {
+      throw new Error('Identifiant requis et mot de passe de 8 caractères minimum.');
+    }
+    if (this.getUser(clean)) {
+      throw new Error(`Le compte ${clean} existe déjà.`);
+    }
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        'INSERT INTO users (username, full_name, role, delegation, equipe_code, password_hash, charter_accepted, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?)'
+      )
+      .run(clean, String(fullName || clean).trim(), role, delegation, equipeCode, hashPassword(password), now);
+    return { username: clean, fullName: String(fullName || clean).trim(), role, delegation, equipeCode, charterAccepted: false, revoked: false, createdAt: now };
   }
 
   getUser(username) {
