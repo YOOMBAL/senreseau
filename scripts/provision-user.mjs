@@ -7,8 +7,8 @@
  */
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { VALID_AUTH_ROLES } from '../server/auth.mjs';
-import { RgcsDatabase } from '../server/db.mjs';
+import { createDatabase } from '../server/pgDb.mjs';
+import { validateUserAssignment } from '../server/roles.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
@@ -21,24 +21,30 @@ const username = getArg('--username');
 const fullName = getArg('--name', username);
 const role = getArg('--role', 'AGENT_DEPART');
 const delegation = getArg('--delegation', 'Dakar');
+const sd = getArg('--sd', '') || null;
 const equipeCode = getArg('--equipe', '') || null;
+const organization = getArg('--org', '') || null;
+const wave = getArg('--wave', 'MANUAL') || null;
 const dbPath = getArg('--db', path.join(__dirname, '..', 'server', 'data', 'rgcs.sqlite'));
+const explicitDb = args.includes('--db');
 const password = process.env.RGCS_USER_PASSWORD || '';
 
 if (!username || !password) {
-  console.error('Usage : RGCS_USER_PASSWORD=... node scripts/provision-user.mjs --username <id> [--name "..."] [--role ...] [--delegation ...] [--equipe ...] [--db ...]');
+  console.error('Usage : RGCS_USER_PASSWORD=... node scripts/provision-user.mjs --username <id> [--name "..."] [--role ...] [--delegation ...] [--sd ...] [--equipe ...] [--org ...] [--wave ...] [--db ...]');
   process.exit(1);
 }
-if (!VALID_AUTH_ROLES.includes(role)) {
-  console.error(`Rôle invalide : ${role}. Autorisés : ${VALID_AUTH_ROLES.join(', ')}`);
+const check = validateUserAssignment({ role, delegation });
+if (!check.ok) {
+  console.error(check.error);
   process.exit(1);
 }
 
 process.env.RGCS_ALLOW_DEMO_USERS = 'false';
-const db = new RgcsDatabase(dbPath);
+const db = await createDatabase(explicitDb ? { dbPath, usePostgres: false } : {});
 try {
-  const created = db.createUser({ username, fullName, role, delegation, equipeCode, password });
-  console.log(`Compte créé : ${created.username} (${created.role}, délégation ${created.delegation})`);
+  const created = await db.createUser({ username, fullName, role, delegation, sd, equipeCode, organization, wave, mustChangePassword: true, password });
+  console.log(`Compte créé : ${created.username} (${created.role}, délégation ${created.delegation}, vague ${created.wave})`);
 } finally {
-  db.db.close();
+  if (typeof db.close === 'function') await db.close();
+  else if (db.db?.close) db.db.close();
 }

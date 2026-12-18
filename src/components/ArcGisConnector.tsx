@@ -11,11 +11,12 @@ import {
   ShieldCheck,
   Upload,
 } from 'lucide-react';
-import { apiClient } from '../api/client';
+import { apiClient, type AdminUserRecord, type RolesCatalogResponse } from '../api/client';
 import { buildArcGisAuthorizeUrl, generatePkcePair, type ArcGisServiceSummary } from '../arcgis/restClient';
 import { exportWorkspaceWorkbookXlsx } from '../domain/officeExports';
+import { sessionHasPermission } from '../domain/roles';
 import { getEntityPhotoIds } from '../domain/utilityNetwork';
-import { DELEGATIONS, OBJECT_TYPES } from '../domain/constants';
+import { AUTH_ROLE_LABELS, DELEGATIONS, OBJECT_TYPES } from '../domain/constants';
 import {
   buildEsriJsonFeatures,
   buildGeoJSONExport,
@@ -75,13 +76,40 @@ export function ArcGisConnector({
   const [onlyValidated, setOnlyValidated] = useState(true);
 
   const [auditInfo, setAuditInfo] = useState<{ items: AuditLogEntry[]; chainValid: boolean } | null>(null);
-  const [users, setUsers] = useState<{ username: string; fullName: string; role: string; revoked: boolean }[]>([]);
-  const [newUser, setNewUser] = useState({ username: '', fullName: '', role: 'AGENT_DEPART' as AuthRole, delegation: 'Dakar' as DelegationCode | 'ALL', password: '' });
+  const [users, setUsers] = useState<AdminUserRecord[]>([]);
+  const [rolesCatalog, setRolesCatalog] = useState<RolesCatalogResponse | null>(null);
+  const [showRolesMatrix, setShowRolesMatrix] = useState(false);
+  const [userSearch, setUserSearch] = useState('');
+  const [userRoleFilter, setUserRoleFilter] = useState('ALL');
+  const [userDelFilter, setUserDelFilter] = useState('ALL');
+  const [userWaveFilter, setUserWaveFilter] = useState('ALL');
+  const [userStatusFilter, setUserStatusFilter] = useState<'ALL' | 'active' | 'revoked'>('ALL');
+  const [userPage, setUserPage] = useState(0);
+  const [editingUser, setEditingUser] = useState<string | null>(null);
+  const [editFullName, setEditFullName] = useState('');
+  const [editRole, setEditRole] = useState<AuthRole>('AGENT_DEPART');
+  const [editDel, setEditDel] = useState<DelegationCode | 'ALL'>('Dakar');
+  const [editSd, setEditSd] = useState('');
+  const [editEquipe, setEditEquipe] = useState('');
+  const [editExtraPerms, setEditExtraPerms] = useState('');
+  const [newUser, setNewUser] = useState({
+    username: '',
+    fullName: '',
+    role: 'AGENT_DEPART' as AuthRole,
+    delegation: 'Dakar' as DelegationCode | 'ALL',
+    sd: '',
+    equipeCode: '',
+    organization: 'PROQUELEC',
+    wave: 'M5-M9-BASE',
+    password: '',
+  });
   const [wipeTarget, setWipeTarget] = useState('');
 
-  const roleAllowsExport = !session || ['SUPERVISEUR_N1', 'CONTROLEUR_SENELEC', 'ADMIN_SIG'].includes(session.role);
+  const roleAllowsExport = !session || sessionHasPermission(session, 'export:gis');
   const canExport = roleAllowsExport && mdmAllowExport !== false;
-  const isAdmin = session?.role === 'ADMIN_SIG';
+  const canArcGisRead = !session || sessionHasPermission(session, 'arcgis:read');
+  const canArcGisPush = !session || sessionHasPermission(session, 'arcgis:push');
+  const isAdmin = sessionHasPermission(session, 'users:manage');
 
   const postes = workspace.entities.filter((e) => e.type === 'POSTE_HTA_BT');
 
@@ -107,8 +135,13 @@ export function ArcGisConnector({
   };
 
   useEffect(() => {
+    if (tab === 'rest' && !canArcGisRead) setTab('exports');
+  }, [tab, canArcGisRead]);
+
+  useEffect(() => {
     if (tab !== 'security' || !session?.token) return;
     apiClient.fetchAudit(session.token, 50).then(setAuditInfo).catch(() => {});
+    apiClient.getRolesCatalog(session.token).then(setRolesCatalog).catch(() => {});
     if (isAdmin) apiClient.listUsers(session.token).then((r) => setUsers(r.users)).catch(() => {});
   }, [tab, session?.token, isAdmin]);
 
@@ -313,10 +346,10 @@ export function ArcGisConnector({
     <div className="space-y-4 text-xs">
       <div className="flex gap-1 bg-slate-100 p-1 rounded-xl">
         {([
-          ['rest', 'ArcGIS REST / OAuth2'],
-          ['exports', 'Exports SIG (.gpkg / .shp / H2MC)'],
-          ['security', 'Audit SHA-256 / MDM / Comptes'],
-        ] as const).map(([id, lbl]) => (
+          ...(canArcGisRead ? [['rest', 'ArcGIS REST / OAuth2'] as const] : []),
+          ['exports', 'Exports SIG (.gpkg / .shp / H2MC)'] as const,
+          ['security', isAdmin ? 'Audit / Rôles / Comptes / MDM' : 'Audit SHA-256 / Rôles RBAC'] as const,
+        ]).map(([id, lbl]) => (
           <button
             key={id}
             type="button"
@@ -395,22 +428,27 @@ export function ArcGisConnector({
             </div>
 
             <div className="flex flex-wrap gap-2 pt-1">
-              <button type="button" disabled={busy || !canExport} onClick={() => callArcGis('test')} className="px-3 py-1.5 rounded-lg bg-blue-600 text-white font-bold disabled:opacity-40">
+              <button type="button" disabled={busy || !canArcGisRead} onClick={() => callArcGis('test')} className="px-3 py-1.5 rounded-lg bg-blue-600 text-white font-bold disabled:opacity-40">
                 1. Tester FeatureServer
               </button>
-              <button type="button" disabled={busy || !canExport} onClick={() => callArcGis('schema')} className="px-3 py-1.5 rounded-lg bg-indigo-600 text-white font-bold disabled:opacity-40">
+              <button type="button" disabled={busy || !canArcGisRead} onClick={() => callArcGis('schema')} className="px-3 py-1.5 rounded-lg bg-indigo-600 text-white font-bold disabled:opacity-40">
                 2. Importer domaines / Smart Forms
               </button>
-              <button type="button" disabled={busy || !canExport} onClick={() => callArcGis('pull')} className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white font-bold disabled:opacity-40">
+              <button type="button" disabled={busy || !canArcGisRead} onClick={() => callArcGis('pull')} className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white font-bold disabled:opacity-40">
                 3. Pull /query paginé
               </button>
-              <button type="button" disabled={busy || !canExport} onClick={() => callArcGis('push')} className="px-3 py-1.5 rounded-lg bg-amber-600 text-white font-bold disabled:opacity-40">
+              <button type="button" disabled={busy || !canArcGisPush} onClick={() => callArcGis('push')} title={canArcGisPush ? undefined : 'Réservé SUPERVISEUR_N1 / ADMIN_SIG'} className="px-3 py-1.5 rounded-lg bg-amber-600 text-white font-bold disabled:opacity-40">
                 4. Push /applyEdits (N1)
               </button>
-              <button type="button" disabled={busy || !canExport} onClick={() => callArcGis('replica')} className="px-3 py-1.5 rounded-lg bg-slate-700 text-white font-bold disabled:opacity-40">
+              <button type="button" disabled={busy || !canArcGisPush} onClick={() => callArcGis('replica')} title={canArcGisPush ? undefined : 'Réservé SUPERVISEUR_N1 / ADMIN_SIG'} className="px-3 py-1.5 rounded-lg bg-slate-700 text-white font-bold disabled:opacity-40">
                 5. createReplica (Sync)
               </button>
             </div>
+            {!canArcGisPush && (
+              <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1">
+                Mode lecture seule ArcGIS : votre profil ({session?.role}) peut tester, lire le schéma et tirer (/query), mais le push (/applyEdits) et la création de réplica sont réservés à SUPERVISEUR_N1 / ADMIN_SIG.
+              </p>
+            )}
 
             {serviceInfo && (
               <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-[11px] font-mono">
@@ -597,44 +635,263 @@ export function ArcGisConnector({
       {/* --- TAB 3 : AUDIT SHA-256 / MDM / COMPTES --- */}
       {tab === 'security' && (
         <div className="space-y-3">
-          {isAdmin && session?.token && (
+          {/* Matrice explicite des rôles & permissions (source : GET /api/auth/roles) */}
+          {rolesCatalog && (
             <div className="rounded-xl border border-slate-200 bg-white p-3 space-y-2 sl-card">
-              <div className="font-extrabold text-slate-800">Comptes nominatifs & révocation (§6.4 CDP)</div>
-              <div className="space-y-1">
-                {users.map((u) => (
-                  <div key={u.username} className="flex items-center justify-between p-1.5 rounded bg-slate-50 border border-slate-100">
-                    <span><strong className="font-mono">{u.username}</strong> · {u.role}</span>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        await apiClient.revokeUser(session.token!, u.username, !u.revoked);
-                        setUsers((prev) => prev.map((x) => (x.username === u.username ? { ...x, revoked: !x.revoked } : x)));
-                      }}
-                      className={`px-2 py-0.5 rounded font-bold text-[10px] ${u.revoked ? 'bg-emerald-600 text-white' : 'bg-red-600 text-white'}`}
-                    >
-                      {u.revoked ? 'Réactiver' : 'Révoquer'}
-                    </button>
+              <div className="flex items-center justify-between gap-2">
+                <div className="font-extrabold text-slate-800 flex items-center gap-1.5">
+                  <ShieldCheck className="w-4 h-4 text-blue-600" />
+                  Matrice RBAC explicite ({rolesCatalog.roles.length} rôles · {Object.keys(rolesCatalog.permissions).length} permissions atomiques)
+                </div>
+                <button type="button" onClick={() => setShowRolesMatrix((v) => !v)} className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-[11px]">
+                  {showRolesMatrix ? 'Masquer la matrice' : 'Afficher rôles & limites'}
+                </button>
+              </div>
+              {showRolesMatrix && (
+                <div className="space-y-2 pt-2 border-t border-slate-100">
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
+                    {rolesCatalog.roles.map((r) => (
+                      <div key={r.code} className="rounded-lg border border-slate-200 bg-slate-50 p-2.5 space-y-1">
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="font-mono font-extrabold text-[11px] text-slate-900">{r.code}</span>
+                          <span className="px-1.5 py-0.5 rounded bg-blue-100 text-blue-800 font-bold text-[9px]">{r.organization}</span>
+                        </div>
+                        <div className="text-[11px] font-semibold text-slate-700">{r.label}</div>
+                        <div className="text-[10px] text-slate-600">{r.description}</div>
+                        <div className="text-[10px] text-slate-500 pt-1">
+                          <strong>Périmètre :</strong> {r.requiresSingleDelegation ? '1 délégation stricte' : '1 délégation ou ALL'} · <strong>{r.permissions.length}</strong> perms
+                        </div>
+                        <ul className="list-disc pl-3.5 text-[10px] text-amber-900 space-y-0.5">
+                          {r.limits.map((lim, i) => <li key={i}>{lim}</li>)}
+                        </ul>
+                      </div>
+                    ))}
+                  </div>
+                  <p className="text-[10px] text-slate-500">
+                    Extensible sans redéveloppement via <code className="font-mono">extraPermissions</code> / <code className="font-mono">deniedPermissions</code> par compte ou via un fichier JSON <code className="font-mono">RGCS_EXTRA_ROLES_FILE</code>.
+                  </p>
+                </div>
+              )}
+            </div>
+          )}
+
+          {isAdmin && session?.token && (() => {
+            const PAGE_SIZE = 30;
+            const q = userSearch.trim().toLowerCase();
+            const waves = Array.from(new Set(users.map((u) => u.wave).filter(Boolean) as string[])).sort();
+            const filteredUsers = users.filter((u) => {
+              if (userRoleFilter !== 'ALL' && u.role !== userRoleFilter) return false;
+              if (userDelFilter === '__NAT__' && u.delegation !== 'ALL') return false;
+              else if (userDelFilter !== 'ALL' && userDelFilter !== '__NAT__' && u.delegation !== userDelFilter) return false;
+              if (userWaveFilter !== 'ALL' && (u.wave || '') !== userWaveFilter) return false;
+              if (userStatusFilter === 'active' && u.revoked) return false;
+              if (userStatusFilter === 'revoked' && !u.revoked) return false;
+              if (q && ![u.username, u.fullName, u.equipeCode, u.sd, u.organization, u.jobTitle].some((v) => String(v || '').toLowerCase().includes(q))) return false;
+              return true;
+            });
+            const pageCount = Math.max(1, Math.ceil(filteredUsers.length / PAGE_SIZE));
+            const safePage = Math.min(userPage, pageCount - 1);
+            const pageUsers = filteredUsers.slice(safePage * PAGE_SIZE, (safePage + 1) * PAGE_SIZE);
+            const activeCount = users.filter((u) => !u.revoked).length;
+            const revokedCount = users.length - activeCount;
+            const standbyRenfort = users.filter((u) => u.wave === 'M10-M12-RENFORT' && u.revoked).length;
+            const refreshUsers = async () => {
+              const r = await apiClient.listUsers(session.token!);
+              setUsers(r.users);
+            };
+            return (
+            <div className="rounded-xl border border-slate-200 bg-white p-3 space-y-2.5 sl-card">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-extrabold text-slate-800">
+                  Comptes nominatifs & révocation (§6.4 CDP) — <span className="text-emerald-700">{activeCount} actifs</span> / <span className="text-slate-500">{revokedCount} désactivés</span> ({users.length} total)
+                </div>
+                {waves.includes('M10-M12-RENFORT') && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const activate = standbyRenfort > 0;
+                      const r = await apiClient.setWaveRevoked(session.token!, 'M10-M12-RENFORT', !activate);
+                      await refreshUsers();
+                      onToast(`Vague M10-M12-RENFORT : ${r.updated} compte(s) ${activate ? 'activé(s)' : 'remis en réserve'}.`, 'success');
+                    }}
+                    className={`px-2.5 py-1 rounded-lg font-bold text-[10px] ${standbyRenfort > 0 ? 'bg-indigo-600 text-white' : 'bg-slate-200 text-slate-800'}`}
+                  >
+                    {standbyRenfort > 0 ? `Activer vague renfort M10–M12 (${standbyRenfort})` : 'Mettre en réserve M10–M12'}
+                  </button>
+                )}
+              </div>
+
+              {/* Filtres de recherche */}
+              <div className="grid grid-cols-2 sm:grid-cols-6 gap-1.5">
+                <input
+                  type="text"
+                  value={userSearch}
+                  onChange={(e) => { setUserSearch(e.target.value); setUserPage(0); }}
+                  placeholder="Rechercher nom, login, équipe, SD…"
+                  className="col-span-2 px-2 py-1 rounded border border-slate-300 text-[11px]"
+                />
+                <select value={userRoleFilter} onChange={(e) => { setUserRoleFilter(e.target.value); setUserPage(0); }} className="px-2 py-1 rounded border border-slate-300 text-[11px]">
+                  <option value="ALL">Tous rôles</option>
+                  {(Object.keys(AUTH_ROLE_LABELS) as AuthRole[]).map((rc) => (
+                    <option key={rc} value={rc}>{rc}</option>
+                  ))}
+                </select>
+                <select value={userDelFilter} onChange={(e) => { setUserDelFilter(e.target.value); setUserPage(0); }} className="px-2 py-1 rounded border border-slate-300 text-[11px]">
+                  <option value="ALL">Toutes délégations</option>
+                  <option value="__NAT__">National (ALL)</option>
+                  {DELEGATIONS.map((d) => <option key={d.code} value={d.code}>{d.code}</option>)}
+                </select>
+                <select value={userWaveFilter} onChange={(e) => { setUserWaveFilter(e.target.value); setUserPage(0); }} className="px-2 py-1 rounded border border-slate-300 text-[11px]">
+                  <option value="ALL">Toutes vagues</option>
+                  {waves.map((w) => <option key={w} value={w}>{w}</option>)}
+                </select>
+                <select value={userStatusFilter} onChange={(e) => { setUserStatusFilter(e.target.value as 'ALL' | 'active' | 'revoked'); setUserPage(0); }} className="px-2 py-1 rounded border border-slate-300 text-[11px]">
+                  <option value="ALL">Tous statuts</option>
+                  <option value="active">Actifs</option>
+                  <option value="revoked">Réserve / Révoqués</option>
+                </select>
+              </div>
+
+              {/* Liste paginée */}
+              <div className="space-y-1 max-h-80 overflow-y-auto pr-1">
+                {pageUsers.map((u) => (
+                  <div key={u.username} className={`p-1.5 rounded border ${u.revoked ? 'bg-slate-100 border-slate-200 opacity-75' : 'bg-slate-50 border-slate-100'}`}>
+                    {editingUser === u.username ? (
+                      <div className="grid grid-cols-2 sm:grid-cols-6 gap-1 items-center">
+                        <input value={editFullName} onChange={(e) => setEditFullName(e.target.value)} placeholder="Nom complet" className="col-span-2 px-1.5 py-0.5 rounded border border-slate-300 text-[10px]" />
+                        <select value={editRole} onChange={(e) => setEditRole(e.target.value as AuthRole)} className="px-1.5 py-0.5 rounded border border-slate-300 text-[10px]">
+                          {(Object.keys(AUTH_ROLE_LABELS) as AuthRole[]).map((rc) => <option key={rc} value={rc}>{rc}</option>)}
+                        </select>
+                        <select value={editDel} onChange={(e) => setEditDel(e.target.value as DelegationCode | 'ALL')} className="px-1.5 py-0.5 rounded border border-slate-300 text-[10px]">
+                          {DELEGATIONS.map((d) => <option key={d.code} value={d.code}>{d.code}</option>)}
+                          {!['AGENT_POSTE', 'AGENT_DEPART'].includes(editRole) && <option value="ALL">ALL</option>}
+                        </select>
+                        <input value={editEquipe} onChange={(e) => setEditEquipe(e.target.value)} placeholder="Équipe" className="px-1.5 py-0.5 rounded border border-slate-300 text-[10px] font-mono" />
+                        <input value={editSd} onChange={(e) => setEditSd(e.target.value)} placeholder="SD" className="px-1.5 py-0.5 rounded border border-slate-300 text-[10px]" />
+                        <input value={editExtraPerms} onChange={(e) => setEditExtraPerms(e.target.value)} placeholder="extraPermissions (virgules)" className="col-span-4 px-1.5 py-0.5 rounded border border-slate-300 text-[10px] font-mono" />
+                        <div className="col-span-2 flex gap-1 justify-end">
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              try {
+                                const extras = editExtraPerms.split(',').map((s) => s.trim()).filter(Boolean);
+                                const r = await apiClient.updateUser(session.token!, u.username, {
+                                  fullName: editFullName,
+                                  role: editRole,
+                                  delegation: editDel,
+                                  sd: editSd || null,
+                                  equipeCode: editEquipe || null,
+                                  extraPermissions: extras,
+                                });
+                                setUsers((prev) => prev.map((x) => (x.username === u.username ? r.user : x)));
+                                setEditingUser(null);
+                                onToast(`Compte ${u.username} mis à jour.`, 'success');
+                              } catch (e) {
+                                onToast((e as Error).message, 'error');
+                              }
+                            }}
+                            className="px-2 py-0.5 rounded bg-emerald-600 text-white font-bold text-[10px]"
+                          >
+                            Enregistrer
+                          </button>
+                          <button type="button" onClick={() => setEditingUser(null)} className="px-2 py-0.5 rounded bg-slate-300 text-slate-800 font-bold text-[10px]">
+                            Annuler
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                          <strong className="font-mono text-slate-900">{u.username}</strong>
+                          <span className="text-slate-600">{u.fullName}</span>
+                          <span className="px-1.5 py-0.5 rounded bg-blue-100 text-blue-800 font-mono text-[9px] font-bold">{u.role}</span>
+                          <span className="px-1.5 py-0.5 rounded bg-slate-200 text-slate-700 text-[9px] font-bold">{u.delegation}{u.sd ? ` · ${u.sd}` : ''}</span>
+                          {u.equipeCode && <span className="font-mono text-[9px] text-slate-500">{u.equipeCode}</span>}
+                          {u.wave && <span className="px-1 rounded bg-indigo-50 text-indigo-700 text-[9px]">{u.wave}</span>}
+                          {u.mustChangePassword && <span className="px-1 rounded bg-amber-100 text-amber-800 text-[9px]">MDP à changer</span>}
+                          {(u.extraPermissions?.length || 0) > 0 && <span className="px-1 rounded bg-purple-100 text-purple-800 text-[9px]">+{u.extraPermissions!.length} perm</span>}
+                        </div>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingUser(u.username);
+                              setEditFullName(u.fullName);
+                              setEditRole(u.role);
+                              setEditDel(u.delegation);
+                              setEditSd(u.sd || '');
+                              setEditEquipe(u.equipeCode || '');
+                              setEditExtraPerms((u.extraPermissions || []).join(', '));
+                            }}
+                            className="px-2 py-0.5 rounded bg-slate-200 hover:bg-slate-300 text-slate-800 font-bold text-[10px]"
+                          >
+                            Éditer
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await apiClient.revokeUser(session.token!, u.username, !u.revoked);
+                              setUsers((prev) => prev.map((x) => (x.username === u.username ? { ...x, revoked: !x.revoked } : x)));
+                            }}
+                            className={`px-2 py-0.5 rounded font-bold text-[10px] ${u.revoked ? 'bg-emerald-600 text-white' : 'bg-red-600 text-white'}`}
+                          >
+                            {u.revoked ? 'Activer' : 'Révoquer'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 ))}
+                {pageUsers.length === 0 && <div className="text-[11px] text-slate-500 p-2 text-center">Aucun compte ne correspond aux filtres.</div>}
               </div>
+
+              {filteredUsers.length > PAGE_SIZE && (
+                <div className="flex items-center justify-between text-[11px] text-slate-600">
+                  <span>Affichage {safePage * PAGE_SIZE + 1}–{Math.min((safePage + 1) * PAGE_SIZE, filteredUsers.length)} sur {filteredUsers.length}</span>
+                  <div className="flex gap-1">
+                    <button type="button" disabled={safePage === 0} onClick={() => setUserPage((p) => Math.max(0, p - 1))} className="px-2 py-0.5 rounded border border-slate-300 disabled:opacity-40">Préc.</button>
+                    <span className="px-2 py-0.5 font-mono">{safePage + 1}/{pageCount}</span>
+                    <button type="button" disabled={safePage >= pageCount - 1} onClick={() => setUserPage((p) => Math.min(pageCount - 1, p + 1))} className="px-2 py-0.5 rounded border border-slate-300 disabled:opacity-40">Suiv.</button>
+                  </div>
+                </div>
+              )}
+
+              {/* Création d'un compte nominatif */}
               <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5 pt-2 border-t border-slate-200">
                 <input type="text" value={newUser.username} onChange={(e) => setNewUser((u) => ({ ...u, username: e.target.value }))} placeholder="identifiant" className="px-2 py-1 rounded border border-slate-300 font-mono text-[11px]" />
-                <input type="text" value={newUser.fullName} onChange={(e) => setNewUser((u) => ({ ...u, fullName: e.target.value }))} placeholder="Nom complet" className="px-2 py-1 rounded border border-slate-300 text-[11px]" />
-                <select value={newUser.role} onChange={(e) => setNewUser((u) => ({ ...u, role: e.target.value as AuthRole }))} className="px-2 py-1 rounded border border-slate-300 text-[11px]">
-                  <option value="AGENT_DEPART">AGENT_DEPART</option>
-                  <option value="AGENT_POSTE">AGENT_POSTE</option>
-                  <option value="SUPERVISEUR_N1">SUPERVISEUR_N1</option>
-                  <option value="CONTROLEUR_SENELEC">CONTROLEUR_SENELEC</option>
-                  <option value="ADMIN_SIG">ADMIN_SIG</option>
+                <input type="text" value={newUser.fullName} onChange={(e) => setNewUser((u) => ({ ...u, fullName: e.target.value }))} placeholder="Nom complet / libellé" className="px-2 py-1 rounded border border-slate-300 text-[11px]" />
+                <select
+                  value={newUser.role}
+                  onChange={(e) => {
+                    const role = e.target.value as AuthRole;
+                    setNewUser((u) => ({
+                      ...u,
+                      role,
+                      delegation: ['AGENT_POSTE', 'AGENT_DEPART'].includes(role) && u.delegation === 'ALL' ? 'Dakar' : u.delegation,
+                    }));
+                  }}
+                  className="px-2 py-1 rounded border border-slate-300 text-[11px]"
+                >
+                  {(Object.keys(AUTH_ROLE_LABELS) as AuthRole[]).map((rc) => (
+                    <option key={rc} value={rc}>{rc}</option>
+                  ))}
                 </select>
+                <select value={newUser.delegation} onChange={(e) => setNewUser((u) => ({ ...u, delegation: e.target.value as DelegationCode | 'ALL' }))} className="px-2 py-1 rounded border border-slate-300 text-[11px]">
+                  {DELEGATIONS.map((d) => <option key={d.code} value={d.code}>{d.code}</option>)}
+                  {!['AGENT_POSTE', 'AGENT_DEPART'].includes(newUser.role) && <option value="ALL">ALL (National)</option>}
+                </select>
+                <input type="text" value={newUser.equipeCode} onChange={(e) => setNewUser((u) => ({ ...u, equipeCode: e.target.value }))} placeholder="Code équipe (ex: EQ-DEP-DKR-051)" className="px-2 py-1 rounded border border-slate-300 font-mono text-[11px]" />
+                <input type="text" value={newUser.sd} onChange={(e) => setNewUser((u) => ({ ...u, sd: e.target.value }))} placeholder="Secteur / SD (optionnel)" className="px-2 py-1 rounded border border-slate-300 text-[11px]" />
+                <input type="text" value={newUser.organization} onChange={(e) => setNewUser((u) => ({ ...u, organization: e.target.value }))} placeholder="Organisation" className="px-2 py-1 rounded border border-slate-300 text-[11px]" />
+                <input type="text" value={newUser.wave} onChange={(e) => setNewUser((u) => ({ ...u, wave: e.target.value }))} placeholder="Vague (ex: M5-M9-BASE)" className="px-2 py-1 rounded border border-slate-300 text-[11px]" />
                 <input type="password" value={newUser.password} onChange={(e) => setNewUser((u) => ({ ...u, password: e.target.value }))} placeholder="Mot de passe (≥8)" className="px-2 py-1 rounded border border-slate-300 text-[11px]" />
                 <button
                   type="button"
                   onClick={async () => {
                     try {
-                      const r = await apiClient.createUser(session.token!, newUser);
+                      const r = await apiClient.createUser(session.token!, { ...newUser, mustChangePassword: true });
                       setUsers((prev) => [...prev, r.user].sort((a, b) => a.username.localeCompare(b.username)));
-                      setNewUser({ username: '', fullName: '', role: 'AGENT_DEPART', delegation: 'Dakar', password: '' });
+                      setNewUser({ username: '', fullName: '', role: 'AGENT_DEPART', delegation: 'Dakar', sd: '', equipeCode: '', organization: 'PROQUELEC', wave: 'M5-M9-BASE', password: '' });
                       onToast(`Compte ${r.user.username} créé.`, 'success');
                     } catch (e) {
                       onToast((e as Error).message, 'error');
@@ -661,7 +918,8 @@ export function ArcGisConnector({
                 </button>
               </div>
             </div>
-          )}
+            );
+          })()}
 
           <div className="rounded-xl border border-slate-200 bg-white p-3 space-y-2 sl-card">
             <div className="flex items-center justify-between">

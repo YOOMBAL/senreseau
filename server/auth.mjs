@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+export { VALID_AUTH_ROLES } from './roles.mjs';
 
 const EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
 
@@ -113,8 +114,6 @@ export function hasAnyRole(user, allowed) {
   return allowed.includes(user.role);
 }
 
-export const VALID_AUTH_ROLES = ['AGENT_POSTE', 'AGENT_DEPART', 'SUPERVISEUR_N1', 'CONTROLEUR_SENELEC', 'ADMIN_SIG'];
-
 export function isSafeExternalUrl(rawUrl, allowedHostsCsv = process.env.ARCGIS_ALLOWED_HOSTS || '') {
   try {
     const u = new URL(String(rawUrl));
@@ -160,10 +159,11 @@ export function getDemoUsersSeed() {
     console.warn('[RGCS AUTH] RGCS_DEMO_PASSWORD absent : un mot de passe éphémère a été généré pour les comptes de démonstration.');
   }
   return [
-    { username: 'agent.dakar', fullName: 'Agent Départ Dakar', role: 'AGENT_DEPART', delegation: 'Dakar', equipeCode: 'EQ-DEP-DKR-014', password: devPass },
-    { username: 'agent.poste.dkr', fullName: 'Agent Poste Dakar', role: 'AGENT_POSTE', delegation: 'Dakar', equipeCode: 'EQ-PST-DKR-002', password: devPass },
-    { username: 'sup.n1', fullName: 'SUP-01 · Mamadou Diop (PROQUELEC)', role: 'SUPERVISEUR_N1', delegation: 'ALL', equipeCode: 'SUP-NAT', password: devPass },
-    { username: 'controleur.senelec', fullName: 'Contrôleur N2/N3 (Senelec)', role: 'CONTROLEUR_SENELEC', delegation: 'ALL', equipeCode: 'SENELEC-SIG', password: devPass },
-    { username: 'admin.sig', fullName: 'Administrateur SIG / DSI', role: 'ADMIN_SIG', delegation: 'ALL', equipeCode: 'DSI-SIG', password: devPass },
+    { username: 'agent.dakar', fullName: 'Agent Départ Dakar', role: 'AGENT_DEPART', delegation: 'Dakar', equipeCode: 'EQ-DEP-DKR-014', organization: 'PROQUELEC', wave: 'DEMO', password: devPass },
+    { username: 'agent.poste.dkr', fullName: 'Agent Poste Dakar', role: 'AGENT_POSTE', delegation: 'Dakar', equipeCode: 'EQ-PST-DKR-002', organization: 'PROQUELEC', wave: 'DEMO', password: devPass },
+    { username: 'sup.n1', fullName: 'SUP-01 · Mamadou Diop (PROQUELEC)', role: 'SUPERVISEUR_N1', delegation: 'ALL', equipeCode: 'SUP-NAT', organization: 'PROQUELEC', wave: 'DEMO', password: devPass },
+    { username: 'controleur.senelec', fullName: 'Contrôleur N2/N3 (Senelec)', role: 'CONTROLEUR_SENELEC', delegation: 'ALL', equipeCode: 'SENELEC-SIG', organization: 'SENELEC', wave: 'DEMO', password: devPass },
+    { username: 'lecteur.copil', fullName: 'Lecteur COPIL / Direction', role: 'LECTEUR_COPIL', delegation: 'ALL', equipeCode: 'COPIL', organization: 'DIRECTION', wave: 'DEMO', password: devPass },
+    { username: 'admin.sig', fullName: 'Administrateur SIG / DSI', role: 'ADMIN_SIG', delegation: 'ALL', equipeCode: 'DSI-SIG', organization: 'DSI', wave: 'DEMO', password: devPass },
   ];
 }

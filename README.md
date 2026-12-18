@@ -4,7 +4,7 @@ Application terrain hors-ligne de cartographie du réseau BT Senelec (**9 789 po
 
 > **Confidentialité & périmètre (§6.4 CDP Sénégal) :** aucune donnée financière dans le code/UI/exports, interdiction stricte de collecte des numéros de téléphone clients (client + serveur), mode constat strict sur les anomalies et interdiction de manœuvrer les ouvrages (appel du point focal réseau Senelec).
 
-## Architecture (Lots A à F — v2.2)
+## Architecture (Lots A à G — v2.3)
 
 | Lot | Fonctionnalités implémentées |
 |---|---|
@@ -14,6 +14,7 @@ Application terrain hors-ligne de cartographie du réseau BT Senelec (**9 789 po
 | **Lot D — Durcissement & Sécurité** | Upload/réhydratation photos binaires bout en bout, sync bidirectionnelle delta + verrouillage optimiste par `version`, HSE journalière bloquante et synchronisée, workspace vide en production, RBAC strict réceptions + isolation délégation + charte CDP obligatoire côté serveur, CORS/anti-SSRF/rate-limit/logout JWT, CLI `scripts/provision-user.mjs`, chiffrement AES-GCM 256 effectif par fiche dans IndexedDB v2. |
 | **Lot E — Évolutions v2.1** | **Multi-photos** par objet (`photoIds[]`) + ré-injection **EXIF JPEG APP1** en pur TypeScript (`src/domain/exif.ts`), exports bureautiques natifs **`.pdf`**, **`.docx`** et **`.xlsx`** (`src/domain/officeExports.ts`), édition interactive de sommets (*vertex editing*), **polygones** (emprises), **altitude 3D Z**, moteur **Utility Network** (traçage amont/aval avec barrières — constat strict), **Arcade** étendu sécurisé, **Workforce** (assignation de tournées), réconciliation **CRM H2MC** (sans téléphone ni donnée financière). |
 | **Lot F — Montée en charge nationale (v2.2)** | Adaptateur **PostgreSQL / PostGIS** (`server/pgDb.mjs`, `pg.Pool`, `BIGINT`, `ST_Intersects`, `pg_advisory_xact_lock`, streaming keyset `iterateEntities`/`iterateSerials`), SQLite WAL optimisé + 6 tables SQL indexées migrées depuis `kv_state` + `entity_photos` O(1) + `revoked_jtis` persisté + transactions `BEGIN IMMEDIATE` (8× retry), clustering multi-cœurs (`server/cluster.mjs`), compression `gzip`, **Bloom en cache avec `ETag` / `304`** (streaming O(1) RAM, filtrable par `?delegation=`), `/api/postes`, `/api/entities/summary`, `/api/workspace` paginé par curseur / delta `?since=` / scopé `?posteId=`/`?bbox=`, `/api/exports/geojson` en streaming O(1) RAM, OGC API Features paginé, sharding photos 2 niveaux + **client S3 / MinIO AWS SigV4 natif** (sans SDK), ArcGIS `applyArcGisEdits` par lots de 500 & pagination sans plafond (`maxPages: 0`), client **IDs sans plafond** (`generateEntityId` O(1) + `deviceTag`), **IndexedDB incrémental** + clé PBKDF2 en cache, upload photos parallèle ×5, push par lots de 500, pull paginé/delta, purge auto blobs photo (> 200), culling viewport Leaflet 2D, réconciliation CRM SQL paginée. |
+| **Lot G — RBAC strict & comptes (v2.3)** | Registre centralisé `server/roles.mjs` + `src/domain/roles.ts` (**6 rôles** incluant `LECTEUR_COPIL` en lecture seule stricte, **25 permissions atomiques**, `GET /api/auth/roles`), cloisonnement serveur par type d'objet (`POSTE` vs `DEPART`, contrôleur Senelec bloqué sur écriture entités & photos), séparation `crm:read`/`crm:import` et `arcgis:read`/`arcgis:push`, `delegation: 'ALL'` interdit aux agents terrain, extensibilité via `extraPermissions`/`deniedPermissions` et `RGCS_EXTRA_ROLES_FILE` (`config/extra-roles.example.json`), rotation MDP (`POST /api/auth/change-password`), console admin paginée/filtrable + matrice RBAC, référentiel déclaratif `config/accounts-roster.json` (338 comptes = 302 actifs M5–M9 + 36 renfort M10–M12 en réserve), catalogue sans secret `config/accounts-catalog.csv`, CLI idempotent `scripts/provision-roster.mjs` (SQLite/PostGIS, CSV RH, `--add-team`, `--activate-wave`). |
 
 ## Capacité & scalabilité
 - **Côté serveur (PostgreSQL/PostGIS + S3/MinIO + cluster Node)** : **dépasse 2 300 000 clients sans plafond logiciel dur** (IDs illimités, compteurs `BIGINT`, streaming O(1) RAM, pagination par curseur). La capacité croît avec l’infrastructure (10 M, 50 M, 100 M+ avec dimensionnement/partitionnement).
@@ -29,12 +30,22 @@ npm run server:cluster   # API backend multi-cœurs (RGCS_WORKERS)
 npm run dev              # Frontend Vite sur http://0.0.0.0:5173 (proxy /api -> 8787)
 ```
 
-Comptes de démonstration locaux (désactivables via `RGCS_ALLOW_DEMO_USERS=false`, mot de passe configurable via `RGCS_DEMO_PASSWORD`) : `agent.dakar`, `agent.poste.dkr`, `sup.n1`, `controleur.senelec`, `admin.sig`.
+Comptes de démonstration locaux (désactivables via `RGCS_ALLOW_DEMO_USERS=false` ou `--purge-demo`, mot de passe configurable via `RGCS_DEMO_PASSWORD`) : `agent.dakar`, `agent.poste.dkr`, `sup.n1`, `controleur.senelec`, `lecteur.copil`, `admin.sig`.
+
+## Provisionnement & extensibilité des comptes (338 comptes §7.2)
+
+```bash
+npm run roster:provision          # Crée les 338 comptes (302 actifs + 36 renfort M10–M12 en réserve), mots de passe CSPRNG -> server/data/initial-credentials.csv (chmod 600, ignoré par Git)
+npm run roster:catalog            # Régénère config/accounts-catalog.csv (sans mot de passe, éditable dans Excel)
+node scripts/provision-roster.mjs --csv rh-agents.csv --update-meta   # Importe les vrais noms sans toucher aux mots de passe
+node scripts/provision-roster.mjs --add-team --type DEPART --delegation Dakar --count 2 --wave M11-EXT --active
+node scripts/provision-roster.mjs --activate-wave M10-M12-RENFORT     # Active les 36 agents renfort M10–M12
+```
 
 ## Vérification & tests
 
 ```bash
-npm run check    # typecheck (tsc) + vitest (47 tests, Lots A à F) + vite build
+npm run check    # typecheck (tsc) + vitest (53 tests, Lots A à G) + vite build
 ```
 
 ## Déploiement production (PostGIS + MinIO + Martin + GDAL)

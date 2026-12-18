@@ -24,7 +24,7 @@ export const ROLES: {
   { id: 'poste', label: 'Équipe Poste', badge: '18 éq.', allowedAuthRoles: ['AGENT_POSTE', 'SUPERVISEUR_N1', 'ADMIN_SIG'] },
   { id: 'depart', label: 'Équipe Départ', badge: '120→138', allowedAuthRoles: ['AGENT_DEPART', 'SUPERVISEUR_N1', 'ADMIN_SIG'] },
   { id: 'qualite', label: 'Qualité N1 / N2-N3', badge: '10 sup.', allowedAuthRoles: ['SUPERVISEUR_N1', 'CONTROLEUR_SENELEC', 'ADMIN_SIG'] },
-  { id: 'arcgis_copil', label: 'ArcGIS / COPIL', badge: 'SIG / Lot 1', allowedAuthRoles: ['SUPERVISEUR_N1', 'CONTROLEUR_SENELEC', 'ADMIN_SIG'] },
+  { id: 'arcgis_copil', label: 'ArcGIS / COPIL', badge: 'SIG / Lot 1', allowedAuthRoles: ['SUPERVISEUR_N1', 'CONTROLEUR_SENELEC', 'LECTEUR_COPIL', 'ADMIN_SIG'] },
 ];
 
 export const AUTH_ROLE_LABELS: Record<AuthRole, string> = {
@@ -32,6 +32,7 @@ export const AUTH_ROLE_LABELS: Record<AuthRole, string> = {
   AGENT_DEPART: 'Agent Équipe Départ (PROQUELEC)',
   SUPERVISEUR_N1: 'Superviseur Qualité N1 (PROQUELEC)',
   CONTROLEUR_SENELEC: 'Contrôleur N2/N3 (Senelec)',
+  LECTEUR_COPIL: 'Lecteur COPIL / Direction (Lecture seule)',
   ADMIN_SIG: 'Administrateur SIG / DSI',
 };
 

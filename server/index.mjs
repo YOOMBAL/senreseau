@@ -14,15 +14,21 @@ import {
 import {
   assertProductionAuthConfig,
   findPhoneInObject,
-  hasAnyRole,
   isSafeExternalUrl,
   signJwt,
-  VALID_AUTH_ROLES,
   verifyJwt,
   verifyPassword,
 } from './auth.mjs';
 import { RgcsDatabase } from './db.mjs';
 import { buildSerializedBloomFilter, buildSerializedBloomFilterAsync } from './dedup.mjs';
+import {
+  canUserCallSyncPush,
+  canUserWriteEntityType,
+  getPublicRolesCatalog,
+  hasPermission,
+  resolveUserPermissions,
+  validateUserAssignment,
+} from './roles.mjs';
 import {
   buildGeoPackageBuffer,
   buildMbTilesBuffer,
@@ -34,9 +40,29 @@ import { createDatabase } from './pgDb.mjs';
 import { PhotoObjectStore } from './storage.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const EXPORT_ROLES = ['SUPERVISEUR_N1', 'CONTROLEUR_SENELEC', 'ADMIN_SIG'];
-const N1_ROLES = ['SUPERVISEUR_N1', 'ADMIN_SIG'];
-const N3_ROLES = ['CONTROLEUR_SENELEC', 'ADMIN_SIG'];
+function toPublicUser(user) {
+  if (!user) return null;
+  return {
+    username: user.username,
+    fullName: user.fullName,
+    role: user.role,
+    delegation: user.delegation,
+    sd: user.sd || null,
+    equipeCode: user.equipeCode || null,
+    organization: user.organization || null,
+    jobTitle: user.jobTitle || null,
+    wave: user.wave || null,
+    mustChangePassword: Boolean(user.mustChangePassword),
+    extraPermissions: Array.isArray(user.extraPermissions) ? user.extraPermissions : [],
+    deniedPermissions: Array.isArray(user.deniedPermissions) ? user.deniedPermissions : [],
+    permissions: Array.from(resolveUserPermissions(user)),
+    charterAccepted: Boolean(user.charterAccepted),
+    charterAcceptedAt: user.charterAcceptedAt || null,
+    revoked: Boolean(user.revoked),
+    createdAt: user.createdAt || null,
+    updatedAt: user.updatedAt || null,
+  };
+}
 const DEFAULT_MAX_BODY_BYTES = Math.max(5, Number(process.env.RGCS_MAX_BODY_MB || 25)) * 1024 * 1024;
 const GZIP_THRESHOLD_BYTES = 2048;
 
@@ -125,7 +151,9 @@ function filterPhoneFreeRecords(incoming) {
 
 const CHARTER_EXEMPT_PATHS = new Set([
   '/api/auth/me',
+  '/api/auth/roles',
   '/api/auth/charter',
+  '/api/auth/change-password',
   '/api/auth/logout',
   '/api/mdm/status',
   '/api/mdm/ack-wipe',
@@ -153,8 +181,8 @@ function canWriteReception(user, record, action = '') {
     ['ACCEPTE', 'ACCEPTE_AVEC_RESERVES', 'REJETE', 'REJETE_N3'].includes(status) ||
     Boolean(record?.ouvertLot1) ||
     ['N3_DECISION', 'OPEN_LOT1', 'SAMPLE_N3'].includes(act);
-  if (isN3Action) return hasAnyRole(user, N3_ROLES);
-  return hasAnyRole(user, [...N1_ROLES, ...N3_ROLES]);
+  if (isN3Action) return hasPermission(user, 'n3:decide');
+  return hasPermission(user, 'n1:validate') || hasPermission(user, 'n3:decide');
 }
 
 function mergeRecordsById(existing, incoming) {
@@ -302,15 +330,7 @@ export function createApiServer(opts = {}) {
         });
         return sendJson(res, {
           token,
-          user: {
-            username: user.username,
-            fullName: user.fullName,
-            role: user.role,
-            delegation: user.delegation,
-            equipeCode: user.equipeCode,
-            charterAccepted: user.charterAccepted,
-            charterAcceptedAt: user.charterAcceptedAt,
-          },
+          user: toPublicUser(user),
         });
       }
 
@@ -322,15 +342,36 @@ export function createApiServer(opts = {}) {
       }
 
       if (pathname === '/api/auth/me' && req.method === 'GET') {
-        return sendJson(res, {
-          username: user.username,
-          fullName: user.fullName,
+        return sendJson(res, toPublicUser(user));
+      }
+
+      if (pathname === '/api/auth/roles' && req.method === 'GET') {
+        return sendJson(res, getPublicRolesCatalog(), 200, req);
+      }
+
+      if (pathname === '/api/auth/change-password' && req.method === 'POST') {
+        const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+        const curPw = String(body.currentPassword || '');
+        const newPw = String(body.newPassword || '');
+        if (!verifyPassword(curPw, user.passwordHash)) {
+          return sendJson(res, { error: 'Mot de passe actuel incorrect.' }, 401, req);
+        }
+        if (newPw.length < 8) {
+          return sendJson(res, { error: 'Le nouveau mot de passe doit contenir au moins 8 caractères.' }, 400, req);
+        }
+        if (newPw === curPw) {
+          return sendJson(res, { error: 'Le nouveau mot de passe doit différer de l’ancien.' }, 400, req);
+        }
+        await db.setUserPassword(user.username, newPw, false);
+        await db.appendAudit({
+          actor: user.username,
           role: user.role,
-          delegation: user.delegation,
-          equipeCode: user.equipeCode,
-          charterAccepted: user.charterAccepted,
-          charterAcceptedAt: user.charterAcceptedAt,
+          action: 'PASSWORD_CHANGED',
+          targetType: 'USER',
+          targetId: user.username,
+          summary: 'Rotation volontaire ou initiale du mot de passe.',
         });
+        return sendJson(res, { ok: true, mustChangePassword: false }, 200, req);
       }
 
       if (pathname === '/api/auth/charter' && req.method === 'POST') {
@@ -363,16 +404,36 @@ export function createApiServer(opts = {}) {
       }
 
       if (pathname === '/api/auth/users' && req.method === 'GET') {
-        if (!hasAnyRole(user, ['ADMIN_SIG'])) return sendJson(res, { error: 'Accès réservé ADMIN_SIG.' }, 403, req);
-        return sendJson(res, { users: await db.listUsers() }, 200, req);
+        if (!hasPermission(user, 'users:manage')) return sendJson(res, { error: 'Accès réservé ADMIN_SIG.' }, 403, req);
+        const hasFilter = ['role', 'delegation', 'wave', 'status', 'search', 'limit', 'offset'].some((k) => url.searchParams.has(k));
+        if (hasFilter) {
+          const r = await db.listUsers({
+            role: url.searchParams.get('role') || 'ALL',
+            delegation: url.searchParams.get('delegation') || 'ALL',
+            wave: url.searchParams.get('wave') || 'ALL',
+            status: url.searchParams.get('status') || 'ALL',
+            search: url.searchParams.get('search') || '',
+            limit: url.searchParams.get('limit') ? Number(url.searchParams.get('limit')) : undefined,
+            offset: url.searchParams.get('offset') ? Number(url.searchParams.get('offset')) : 0,
+          });
+          return sendJson(res, { ...r, users: r.users.map(toPublicUser) }, 200, req);
+        }
+        const all = await db.listUsers();
+        return sendJson(res, { users: all.map(toPublicUser), total: all.length }, 200, req);
       }
 
       if (pathname === '/api/auth/users' && req.method === 'POST') {
-        if (!hasAnyRole(user, ['ADMIN_SIG'])) return sendJson(res, { error: 'Accès réservé ADMIN_SIG.' }, 403, req);
+        if (!hasPermission(user, 'users:manage')) return sendJson(res, { error: 'Accès réservé ADMIN_SIG.' }, 403, req);
         const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
-        if (!VALID_AUTH_ROLES.includes(body.role)) {
-          return sendJson(res, { error: `Rôle invalide. Valeurs autorisées : ${VALID_AUTH_ROLES.join(', ')}.` }, 400, req);
-        }
+        const check = validateUserAssignment({
+          role: body.role,
+          delegation: body.delegation || 'Dakar',
+          extraPermissions: body.extraPermissions,
+          deniedPermissions: body.deniedPermissions,
+        });
+        if (!check.ok) return sendJson(res, { error: check.error }, 400, req);
+        const phoneField = findPhoneInObject({ fullName: body.fullName, jobTitle: body.jobTitle, equipeCode: body.equipeCode });
+        if (phoneField) return sendJson(res, { error: `Numéro de téléphone interdit (${phoneField}).` }, 400, req);
         try {
           const created = await db.createUser(body);
           await db.appendAudit({
@@ -381,16 +442,66 @@ export function createApiServer(opts = {}) {
             action: 'USER_CREATED',
             targetType: 'USER',
             targetId: created.username,
-            summary: `Création du compte nominatif ${created.username} (${created.role}, ${created.delegation}).`,
+            summary: `Création du compte nominatif ${created.username} (${created.role}, ${created.delegation}${created.wave ? `, ${created.wave}` : ''}).`,
           });
-          return sendJson(res, { user: created }, 201, req);
+          return sendJson(res, { user: toPublicUser(created) }, 201, req);
         } catch (err) {
           return sendJson(res, { error: err.message }, 409, req);
         }
       }
 
+      if (pathname === '/api/auth/users/wave' && req.method === 'POST') {
+        if (!hasPermission(user, 'users:manage')) return sendJson(res, { error: 'Accès réservé ADMIN_SIG.' }, 403, req);
+        const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+        const wave = String(body.wave || '').trim();
+        if (!wave) return sendJson(res, { error: 'Code vague requis.' }, 400, req);
+        const revoked = body.revoked === true;
+        const updated = await db.setWaveRevoked(wave, revoked);
+        await db.appendAudit({
+          actor: user.username,
+          role: user.role,
+          action: revoked ? 'WAVE_REVOKED' : 'WAVE_ACTIVATED',
+          targetType: 'WAVE',
+          targetId: wave,
+          summary: `Vague ${wave} : ${updated} compte(s) ${revoked ? 'désactivé(s)' : 'activé(s)'}.`,
+        });
+        return sendJson(res, { ok: true, wave, revoked, updated }, 200, req);
+      }
+
+      const userMatch = pathname.match(/^\/api\/auth\/users\/([^/]+)$/);
+      if (userMatch && req.method === 'PUT') {
+        if (!hasPermission(user, 'users:manage')) return sendJson(res, { error: 'Accès réservé ADMIN_SIG.' }, 403, req);
+        const targetUsername = decodeURIComponent(userMatch[1]);
+        const existing = await db.getUser(targetUsername);
+        if (!existing) return sendJson(res, { error: `Compte ${targetUsername} introuvable.` }, 404, req);
+        const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+        const check = validateUserAssignment({
+          role: body.role ?? existing.role,
+          delegation: body.delegation ?? existing.delegation,
+          extraPermissions: body.extraPermissions ?? existing.extraPermissions,
+          deniedPermissions: body.deniedPermissions ?? existing.deniedPermissions,
+        });
+        if (!check.ok) return sendJson(res, { error: check.error }, 400, req);
+        const phoneField = findPhoneInObject({ fullName: body.fullName, jobTitle: body.jobTitle, equipeCode: body.equipeCode });
+        if (phoneField) return sendJson(res, { error: `Numéro de téléphone interdit (${phoneField}).` }, 400, req);
+        try {
+          const updated = await db.updateUser(targetUsername, body);
+          await db.appendAudit({
+            actor: user.username,
+            role: user.role,
+            action: 'USER_UPDATED',
+            targetType: 'USER',
+            targetId: targetUsername,
+            summary: `Mise à jour du compte ${targetUsername} (${updated.role}, ${updated.delegation}, revoked=${updated.revoked}).`,
+          });
+          return sendJson(res, { user: toPublicUser(updated) }, 200, req);
+        } catch (err) {
+          return sendJson(res, { error: err.message }, 400, req);
+        }
+      }
+
       if (pathname === '/api/auth/revoke' && req.method === 'POST') {
-        if (!hasAnyRole(user, ['ADMIN_SIG'])) return sendJson(res, { error: 'Accès réservé ADMIN_SIG.' }, 403);
+        if (!hasPermission(user, 'users:manage')) return sendJson(res, { error: 'Accès réservé ADMIN_SIG.' }, 403);
         const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
         await db.revokeUser(body.username, body.revoked !== false);
         await db.appendAudit({
@@ -422,7 +533,7 @@ export function createApiServer(opts = {}) {
           db.countEntities({ delegation }),
           db.countSerials(),
           db.countPhotos(),
-          hasAnyRole(user, EXPORT_ROLES) ? db.countCrm({ delegation }) : Promise.resolve(0),
+          hasPermission(user, 'crm:read') ? db.countCrm({ delegation }) : Promise.resolve(0),
         ]);
         return sendJson(res, { delegation, total, byType, serials, photos, crmTotal, engine: db.engine });
       }
@@ -440,7 +551,7 @@ export function createApiServer(opts = {}) {
         const delegation = user.delegation === 'ALL' ? (reqDel || 'ALL') : user.delegation;
         const isPaged = url.searchParams.get('paginated') === '1' || Boolean(url.searchParams.get('limit') || cursor || since || posteId || departId || bbox);
         const includeMeta = url.searchParams.get('includeMeta') !== '0' && !cursor;
-        const includeCrm = url.searchParams.get('includeCrm') !== '0' && !cursor && hasAnyRole(user, EXPORT_ROLES);
+        const includeCrm = url.searchParams.get('includeCrm') !== '0' && !cursor && hasPermission(user, 'crm:read');
         const rawLimit = Number(url.searchParams.get('limit') || (isPaged ? 2000 : 50000));
         const limit = Math.max(1, Math.min(50000, Number.isFinite(rawLimit) ? rawLimit : 2000));
         const offset = Math.max(0, Number(url.searchParams.get('offset') || 0));
@@ -495,7 +606,7 @@ export function createApiServer(opts = {}) {
           db.listReserves({ delegation }),
           db.listRisks({ delegation }),
           db.listAssignments({ delegation, assignedTo: user.username }),
-          hasAnyRole(user, EXPORT_ROLES) ? db.countCrm({ delegation }) : Promise.resolve(0),
+          hasPermission(user, 'crm:read') ? db.countCrm({ delegation }) : Promise.resolve(0),
           includeCrm ? db.listCrmPaged({ delegation, limit: 2000, offset: 0 }) : Promise.resolve({ records: [] }),
           db.getKv('qualityConfig', null),
         ]);
@@ -540,8 +651,11 @@ export function createApiServer(opts = {}) {
         });
       }
 
-      // Sync batch push (transaction SQLite/PG + delta entities + CDP phone ban + délégation + unicité série + version optimiste + tables indexées)
+      // Sync batch push (transaction SQLite/PG + delta entities + CDP phone ban + délégation + RBAC type objet + unicité série + version optimiste + tables indexées)
       if (pathname === '/api/sync/push' && req.method === 'POST') {
+        if (!canUserCallSyncPush(user)) {
+          return sendJson(res, { error: 'Profil en lecture seule : synchronisation sortante interdite.' }, 403, req);
+        }
         const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
         const upserts = Array.isArray(body.entities) ? body.entities : [];
         const deletes = Array.isArray(body.deleteIds) ? body.deleteIds : [];
@@ -563,6 +677,11 @@ export function createApiServer(opts = {}) {
             const targetDelegation = e.delegation || existing?.delegation || user.delegation;
             if (!isWithinDelegation(user, targetDelegation) || (existing && !isWithinDelegation(user, existing.delegation))) {
               rejected.push({ id: e.id, reason: `Hors périmètre de délégation (${user.delegation} uniquement).` });
+              continue;
+            }
+            const targetType = e.type || existing?.type;
+            if (!canUserWriteEntityType(user, targetType) || (existing && !canUserWriteEntityType(user, existing.type))) {
+              rejected.push({ id: e.id, reason: `Type d'objet ${targetType} interdit pour le rôle ${user.role}.` });
               continue;
             }
             if (existing && typeof e.version === 'number' && e.version < existing.version) {
@@ -603,7 +722,11 @@ export function createApiServer(opts = {}) {
               rejected.push({ id, reason: `Suppression refusée hors délégation (${user.delegation} uniquement).` });
               continue;
             }
-            if (existing && existing.type === 'POSTE_HTA_BT' && !hasAnyRole(user, ['ADMIN_SIG'])) {
+            if (existing && !canUserWriteEntityType(user, existing.type)) {
+              rejected.push({ id, reason: `Suppression de ${existing.type} interdite pour le rôle ${user.role}.` });
+              continue;
+            }
+            if (existing && existing.type === 'POSTE_HTA_BT' && !hasPermission(user, 'entity:delete:locked_poste')) {
               const rec = db.getReception(existing.id);
               if (rec && (rec.status === 'ACCEPTE' || rec.ouvertLot1)) {
                 rejected.push({ id, reason: 'Suppression interdite sur un poste déjà accepté N3 ou ouvert Lot 1.' });
@@ -629,6 +752,11 @@ export function createApiServer(opts = {}) {
             const targetDelegation = e.delegation || existing?.delegation || user.delegation;
             if (!isWithinDelegation(user, targetDelegation) || (existing && !isWithinDelegation(user, existing.delegation))) {
               rejected.push({ id: e.id, reason: `Hors périmètre de délégation (${user.delegation} uniquement).` });
+              continue;
+            }
+            const targetType = e.type || existing?.type;
+            if (!canUserWriteEntityType(user, targetType) || (existing && !canUserWriteEntityType(user, existing.type))) {
+              rejected.push({ id: e.id, reason: `Type d'objet ${targetType} interdit pour le rôle ${user.role}.` });
               continue;
             }
             if (existing && typeof e.version === 'number' && e.version < existing.version) {
@@ -669,7 +797,11 @@ export function createApiServer(opts = {}) {
               rejected.push({ id, reason: `Suppression refusée hors délégation (${user.delegation} uniquement).` });
               continue;
             }
-            if (existing && existing.type === 'POSTE_HTA_BT' && !hasAnyRole(user, ['ADMIN_SIG'])) {
+            if (existing && !canUserWriteEntityType(user, existing.type)) {
+              rejected.push({ id, reason: `Suppression de ${existing.type} interdite pour le rôle ${user.role}.` });
+              continue;
+            }
+            if (existing && existing.type === 'POSTE_HTA_BT' && !hasPermission(user, 'entity:delete:locked_poste')) {
               const rec = await db.getReception(existing.id);
               if (rec && (rec.status === 'ACCEPTE' || rec.ouvertLot1)) {
                 rejected.push({ id, reason: 'Suppression interdite sur un poste déjà accepté N3 ou ouvert Lot 1.' });
@@ -705,7 +837,7 @@ export function createApiServer(opts = {}) {
         }
         if (Array.isArray(body.assignments) && body.assignments.length) {
           const allowedIncoming = [];
-          const isSup = hasAnyRole(user, [...N1_ROLES, ...N3_ROLES]);
+          const isSup = hasPermission(user, 'workforce:manage');
           for (const a of body.assignments) {
             if (!a || !a.id) continue;
             const existing = await db.getAssignment(a.id);
@@ -767,7 +899,7 @@ export function createApiServer(opts = {}) {
             await db.setReception(k, v);
           }
         }
-        if (body.n1Validations && typeof body.n1Validations === 'object' && hasAnyRole(user, N1_ROLES)) {
+        if (body.n1Validations && typeof body.n1Validations === 'object' && hasPermission(user, 'n1:validate')) {
           for (const v of Object.values(body.n1Validations)) {
             if (!v || typeof v !== 'object') continue;
             const posteDel = (await db.getEntity(v.posteId))?.delegation || v.delegation;
@@ -775,7 +907,7 @@ export function createApiServer(opts = {}) {
             await db.setN1Validation(v);
           }
         }
-        if (body.qualityConfig && typeof body.qualityConfig === 'object' && hasAnyRole(user, N1_ROLES)) {
+        if (body.qualityConfig && typeof body.qualityConfig === 'object' && hasPermission(user, 'quality:config')) {
           await db.setKv('qualityConfig', body.qualityConfig);
         }
 
@@ -795,6 +927,9 @@ export function createApiServer(opts = {}) {
 
       // Binary photo upload/download
       if (pathname === '/api/photos' && req.method === 'POST') {
+        if (!hasPermission(user, 'photo:upload')) {
+          return sendJson(res, { error: 'Téléversement de photo interdit pour ce rôle.' }, 403, req);
+        }
         const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
         if (!body.id || !body.dataBase64) return sendJson(res, { error: 'id et dataBase64 requis.' }, 400);
         const buf = Buffer.from(body.dataBase64, 'base64');
@@ -835,7 +970,7 @@ export function createApiServer(opts = {}) {
 
       // N1 Validation per Poste
       if (pathname === '/api/n1/validate' && req.method === 'POST') {
-        if (!hasAnyRole(user, N1_ROLES)) return sendJson(res, { error: 'Validation N1 réservée au Superviseur PROQUELEC.' }, 403);
+        if (!hasPermission(user, 'n1:validate')) return sendJson(res, { error: 'Validation N1 réservée au Superviseur PROQUELEC.' }, 403);
         const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
         const posteDel = (await db.getEntity(body.posteId))?.delegation || body.delegation;
         if (!isWithinDelegation(user, posteDel)) {
@@ -943,7 +1078,7 @@ export function createApiServer(opts = {}) {
 
       // Quality config JSON
       if (pathname === '/api/config/quality' && req.method === 'PUT') {
-        if (!hasAnyRole(user, N1_ROLES)) return sendJson(res, { error: 'Réservé Superviseur / Admin.' }, 403);
+        if (!hasPermission(user, 'quality:config')) return sendJson(res, { error: 'Réservé Superviseur / Admin.' }, 403);
         const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
         await db.setKv('qualityConfig', body);
         await db.appendAudit({
@@ -959,7 +1094,7 @@ export function createApiServer(opts = {}) {
 
       // Audit trail (hash-chained verification — streaming SQLite pour millions de lignes)
       if (pathname === '/api/audit' && req.method === 'GET') {
-        if (!hasAnyRole(user, EXPORT_ROLES)) return sendJson(res, { error: 'Accès audit réservé.' }, 403, req);
+        if (!hasPermission(user, 'audit:read')) return sendJson(res, { error: 'Accès audit réservé.' }, 403, req);
         const limit = Math.min(5000, Math.max(1, Number(url.searchParams.get('limit') || 200)));
         const verifyParam = url.searchParams.get('verify');
         const verify = verifyParam === '1' ? true : verifyParam === '0' ? false : undefined;
@@ -972,7 +1107,7 @@ export function createApiServer(opts = {}) {
         return sendJson(res, await db.getMdmStatus(deviceId));
       }
       if (pathname === '/api/mdm/wipe-device' && req.method === 'POST') {
-        if (!hasAnyRole(user, ['ADMIN_SIG'])) return sendJson(res, { error: 'Réservé ADMIN_SIG.' }, 403);
+        if (!hasPermission(user, 'mdm:wipe')) return sendJson(res, { error: 'Réservé ADMIN_SIG.' }, 403);
         const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
         await db.requestMdmWipe(body.deviceId, user.username, body.reason);
         await db.appendAudit({
@@ -993,7 +1128,7 @@ export function createApiServer(opts = {}) {
 
       // Exports (STRICT RBAC — agents terrain bloqués §6.4 CDP + isolation délégation + filtres poste/depart/bbox)
       if (pathname === '/api/exports/gpkg' && req.method === 'GET') {
-        if (!hasAnyRole(user, EXPORT_ROLES)) return sendJson(res, { error: 'Export interdit au profil terrain (§6.4 CDP).' }, 403);
+        if (!hasPermission(user, 'export:gis')) return sendJson(res, { error: 'Export interdit au profil terrain (§6.4 CDP).' }, 403);
         const delScope = resolveExportDelegation(user, url.searchParams.get('delegation'));
         if (!delScope.ok) return sendJson(res, { error: delScope.error }, 403);
         const crs = url.searchParams.get('crs') === 'EPSG:32628' ? 'EPSG:32628' : 'EPSG:4326';
@@ -1014,7 +1149,7 @@ export function createApiServer(opts = {}) {
       }
 
       if (pathname === '/api/exports/gdb' && req.method === 'GET') {
-        if (!hasAnyRole(user, EXPORT_ROLES)) return sendJson(res, { error: 'Export interdit au profil terrain (§6.4 CDP).' }, 403);
+        if (!hasPermission(user, 'export:gis')) return sendJson(res, { error: 'Export interdit au profil terrain (§6.4 CDP).' }, 403);
         const delScope = resolveExportDelegation(user, url.searchParams.get('delegation'));
         if (!delScope.ok) return sendJson(res, { error: delScope.error }, 403);
         const crs = url.searchParams.get('crs') === 'EPSG:32628' ? 'EPSG:32628' : 'EPSG:4326';
@@ -1036,7 +1171,7 @@ export function createApiServer(opts = {}) {
 
       // Export GeoJSON en streaming (O(1) RAM même sur plusieurs millions d'objets + gzip)
       if (pathname === '/api/exports/geojson' && req.method === 'GET') {
-        if (!hasAnyRole(user, EXPORT_ROLES)) return sendJson(res, { error: 'Export interdit au profil terrain (§6.4 CDP).' }, 403);
+        if (!hasPermission(user, 'export:gis')) return sendJson(res, { error: 'Export interdit au profil terrain (§6.4 CDP).' }, 403);
         const delScope = resolveExportDelegation(user, url.searchParams.get('delegation'));
         if (!delScope.ok) return sendJson(res, { error: delScope.error }, 403);
         const crs = url.searchParams.get('crs') === 'EPSG:32628' ? 'EPSG:32628' : 'EPSG:4326';
@@ -1075,7 +1210,7 @@ export function createApiServer(opts = {}) {
 
       // OGC API - Features (conforme standard ouvert SIG — paginé, bbox, numberMatched, links next/prev)
       if (pathname === '/api/ogc/collections' && req.method === 'GET') {
-        if (!hasAnyRole(user, EXPORT_ROLES)) return sendJson(res, { error: 'Accès OGC API interdit au profil terrain (§6.4 CDP).' }, 403);
+        if (!hasPermission(user, 'ogc:read')) return sendJson(res, { error: 'Accès OGC API interdit au profil terrain (§6.4 CDP).' }, 403);
         return sendJson(res, {
           collections: ['POSTE_HTA_BT', 'TRANSFORMATEUR', 'TABLEAU_BT', 'DEPART_BT', 'TRONCON_BT', 'SUPPORT_NICHE', 'COFFRET', 'BRANCHEMENT', 'PDL', 'COMPTEUR', 'ECLAIRAGE_PUBLIC', 'SOURCE_ISOLEE'].map((id) => ({
             id,
@@ -1087,7 +1222,7 @@ export function createApiServer(opts = {}) {
       }
       const ogcMatch = pathname.match(/^\/api\/ogc\/collections\/([^/]+)\/items$/);
       if (ogcMatch && req.method === 'GET') {
-        if (!hasAnyRole(user, EXPORT_ROLES)) return sendJson(res, { error: 'Accès OGC API interdit au profil terrain (§6.4 CDP).' }, 403);
+        if (!hasPermission(user, 'ogc:read')) return sendJson(res, { error: 'Accès OGC API interdit au profil terrain (§6.4 CDP).' }, 403);
         const delScope = resolveExportDelegation(user, url.searchParams.get('delegation'));
         if (!delScope.ok) return sendJson(res, { error: delScope.error }, 403);
         const type = decodeURIComponent(ogcMatch[1]);
@@ -1134,7 +1269,7 @@ export function createApiServer(opts = {}) {
         return sendJson(res, { assignments: scoped }, 200, req);
       }
       if (pathname === '/api/workforce/assignments' && req.method === 'POST') {
-        if (!hasAnyRole(user, [...N1_ROLES, ...N3_ROLES])) return sendJson(res, { error: 'Création/assignation de tournée réservée aux superviseurs.' }, 403, req);
+        if (!hasPermission(user, 'workforce:manage')) return sendJson(res, { error: 'Création/assignation de tournée réservée aux superviseurs.' }, 403, req);
         const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
         if (!body.id || !body.title) return sendJson(res, { error: 'id et title requis.' }, 400, req);
         const phoneField = findPhoneInObject(body);
@@ -1157,7 +1292,10 @@ export function createApiServer(opts = {}) {
         const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
         const phoneField = findPhoneInObject(body);
         if (phoneField) return sendJson(res, { error: `Numéro de téléphone interdit (${phoneField}).` }, 400, req);
-        const isSup = hasAnyRole(user, [...N1_ROLES, ...N3_ROLES]);
+        if (!hasPermission(user, 'workforce:manage') && !hasPermission(user, 'workforce:update_own')) {
+          return sendJson(res, { error: 'Profil en lecture seule : modification de tournée interdite.' }, 403, req);
+        }
+        const isSup = hasPermission(user, 'workforce:manage');
         if (!isSup && existing.assignedTo !== user.username && !(user.equipeCode && existing.equipeCode === user.equipeCode)) {
           return sendJson(res, { error: 'Seul le responsable assigné ou un superviseur peut modifier cette tournée.' }, 403, req);
         }
@@ -1172,7 +1310,7 @@ export function createApiServer(opts = {}) {
 
       // CRM H2MC (réconciliation abonnés — table SQL indexée 2,3M+, paginée, zéro téléphone ni donnée commerciale)
       if (pathname === '/api/crm/records' && req.method === 'GET') {
-        if (!hasAnyRole(user, EXPORT_ROLES)) return sendJson(res, { error: 'Accès CRM H2MC réservé.' }, 403, req);
+        if (!hasPermission(user, 'crm:read')) return sendJson(res, { error: 'Accès CRM H2MC réservé.' }, 403, req);
         const reqDel = url.searchParams.get('delegation');
         const delegation = user.delegation === 'ALL' ? (reqDel || 'ALL') : user.delegation;
         const search = url.searchParams.get('search') || '';
@@ -1182,7 +1320,7 @@ export function createApiServer(opts = {}) {
         return sendJson(res, page, 200, req);
       }
       if (pathname === '/api/crm/reconciliation' && req.method === 'GET') {
-        if (!hasAnyRole(user, EXPORT_ROLES)) return sendJson(res, { error: 'Accès CRM H2MC réservé.' }, 403, req);
+        if (!hasPermission(user, 'crm:read')) return sendJson(res, { error: 'Accès CRM H2MC réservé.' }, 403, req);
         const reqDel = url.searchParams.get('delegation');
         const delegation = user.delegation === 'ALL' ? (reqDel || 'ALL') : user.delegation;
         const status = url.searchParams.get('status') || 'ALL';
@@ -1193,7 +1331,7 @@ export function createApiServer(opts = {}) {
         return sendJson(res, result, 200, req);
       }
       if (pathname === '/api/crm/import' && req.method === 'POST') {
-        if (!hasAnyRole(user, EXPORT_ROLES)) return sendJson(res, { error: 'Import CRM H2MC réservé.' }, 403, req);
+        if (!hasPermission(user, 'crm:import')) return sendJson(res, { error: 'Import CRM H2MC réservé à SUPERVISEUR_N1 / ADMIN_SIG.' }, 403, req);
         const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
         const incoming = Array.isArray(body.records) ? body.records : [];
         const clean = [];
@@ -1229,7 +1367,9 @@ export function createApiServer(opts = {}) {
 
       // ArcGIS OAuth2 PKCE token exchange / refresh (avec protection SSRF)
       if (pathname === '/api/arcgis/oauth/exchange' && req.method === 'POST') {
-        if (!hasAnyRole(user, EXPORT_ROLES)) return sendJson(res, { error: 'Connecteur ArcGIS réservé.' }, 403, req);
+        if (!hasPermission(user, 'arcgis:read') && !hasPermission(user, 'arcgis:push')) {
+          return sendJson(res, { error: 'Connecteur ArcGIS réservé.' }, 403, req);
+        }
         const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
         const portalUrl = body.useLocalMock && isMockArcGisAllowed()
           ? (await ensureMockArcgis()).replace(/\/FeatureServer$/, '')
@@ -1252,13 +1392,20 @@ export function createApiServer(opts = {}) {
 
       // ArcGIS REST Server-Side Proxy (real HTTP calls to Esri or embedded mock, SSRF-protected)
       if (pathname === '/api/arcgis/mock-url' && req.method === 'GET') {
-        if (!hasAnyRole(user, EXPORT_ROLES)) return sendJson(res, { error: 'Connecteur ArcGIS réservé.' }, 403, req);
+        if (!hasPermission(user, 'arcgis:read')) return sendJson(res, { error: 'Connecteur ArcGIS réservé.' }, 403, req);
         if (!isMockArcGisAllowed()) return sendJson(res, { error: 'Serveur mock désactivé en production.' }, 403, req);
         const u = await ensureMockArcgis();
         return sendJson(res, { url: u }, 200, req);
       }
       if (pathname.startsWith('/api/arcgis/proxy/') && req.method === 'POST') {
-        if (!hasAnyRole(user, EXPORT_ROLES)) return sendJson(res, { error: 'Connecteur ArcGIS réservé.' }, 403, req);
+        const op = pathname.replace('/api/arcgis/proxy/', '');
+        const isWriteOp = ['push', 'attachment', 'replica'].includes(op);
+        if (isWriteOp && !hasPermission(user, 'arcgis:push')) {
+          return sendJson(res, { error: 'Écriture ArcGIS (push / pièce jointe / réplica) réservée à SUPERVISEUR_N1 / ADMIN_SIG.' }, 403, req);
+        }
+        if (!isWriteOp && !hasPermission(user, 'arcgis:read')) {
+          return sendJson(res, { error: 'Connecteur ArcGIS réservé.' }, 403, req);
+        }
         const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
         if (body.useLocalMock && !isMockArcGisAllowed()) {
           return sendJson(res, { error: 'Serveur mock désactivé en production.' }, 403, req);
@@ -1269,8 +1416,6 @@ export function createApiServer(opts = {}) {
           const check = isSafeExternalUrl(targetUrl);
           if (!check.ok) return sendJson(res, { error: check.reason }, 403, req);
         }
-
-        const op = pathname.replace('/api/arcgis/proxy/', '');
         if (op === 'test') return sendJson(res, await fetchArcGisServiceInfo(targetUrl, body.token));
         if (op === 'schema') return sendJson(res, await fetchArcGisLayerSchema(targetUrl, body.layerId ?? 0, body.token));
         if (op === 'pull') return sendJson(res, await queryArcGisLayerAll({ ...body, featureServerUrl: targetUrl }));

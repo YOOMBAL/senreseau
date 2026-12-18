@@ -5,15 +5,25 @@ CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 CREATE TABLE IF NOT EXISTS rgcs_users (
   username TEXT PRIMARY KEY,
   full_name TEXT NOT NULL,
-  role TEXT NOT NULL CHECK (role IN ('AGENT_POSTE','AGENT_DEPART','SUPERVISEUR_N1','CONTROLEUR_SENELEC','ADMIN_SIG')),
+  role TEXT NOT NULL,
   delegation TEXT NOT NULL,
+  sd TEXT,
   equipe_code TEXT,
+  organization TEXT,
+  job_title TEXT,
+  wave TEXT,
+  must_change_password BOOLEAN NOT NULL DEFAULT FALSE,
+  extra_permissions_json JSONB,
+  denied_permissions_json JSONB,
   password_hash TEXT NOT NULL,
   charter_accepted BOOLEAN NOT NULL DEFAULT FALSE,
   charter_accepted_at TIMESTAMPTZ,
   revoked BOOLEAN NOT NULL DEFAULT FALSE,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+CREATE INDEX IF NOT EXISTS idx_rgcs_users_role_del ON rgcs_users (role, delegation);
+CREATE INDEX IF NOT EXISTS idx_rgcs_users_wave ON rgcs_users (wave);
 
 CREATE TABLE IF NOT EXISTS rgcs_entities (
   id TEXT PRIMARY KEY,

@@ -1,6 +1,8 @@
 node_modules/
 dist/
 server/data/
+*credentials*.csv
+*credentials*.json
 *.sqlite
 *.sqlite-journal
 *.sqlite-wal

@@ -328,6 +328,7 @@ describe('LOT D — Durcissement sécurité, stockage chiffré, PWA & câblage',
     try {
       const adminTok = await auth('admin.sig');
       const dakarTok = await auth('agent.dakar');
+      const posteDkrTok = await auth('agent.poste.dkr');
       const supTok = await auth('sup.n1');
 
       await fetch(`${base}/api/auth/users`, {
@@ -344,15 +345,29 @@ describe('LOT D — Durcissement sécurité, stockage chiffré, PWA & câblage',
       });
       const supDakarTok = await auth('sup.dakar');
 
-      // 1. Agent Dakar crée un poste + compteur + anomalie A1 + HSE validée + tentative d'injection réception ACCEPTE
+      // 1. Agent Poste crée le poste ; Agent Départ crée le compteur + anomalie A1 + HSE validée + tentative d'injection réception ACCEPTE
       const now = new Date().toISOString();
+      const pushPoste = await fetch(`${base}/api/sync/push`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${posteDkrTok}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          deviceId: 'TAB-PST-1',
+          entities: [
+            { id: 'PST-DKR-900', code: 'PST-DKR-900', type: 'POSTE_HTA_BT', label: 'Poste 900', delegation: 'Dakar', lat: 14.68, lon: -17.45, version: 1, attrs: {} },
+          ],
+        }),
+      });
+      expect(pushPoste.status).toBe(200);
+      const pp = await pushPoste.json();
+      expect(pp.accepted).toBe(1);
+      expect(pp.versions['PST-DKR-900']).toBe(1);
+
       const push1 = await fetch(`${base}/api/sync/push`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${dakarTok}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({
           deviceId: 'TAB-DKR-1',
           entities: [
-            { id: 'PST-DKR-900', code: 'PST-DKR-900', type: 'POSTE_HTA_BT', label: 'Poste 900', delegation: 'Dakar', lat: 14.68, lon: -17.45, version: 1, attrs: {} },
             { id: 'CPT-DKR-900', code: 'CPT-DKR-900', type: 'COMPTEUR', label: 'Cpt 900', delegation: 'Dakar', lat: 14.681, lon: -17.45, version: 1, attrs: { numeroSerie: '07388887777', phase: 'L1' } },
           ],
           anomalies: [{ id: 'ANO-1', circuit: 'SECURITE', entityId: 'PST-DKR-900', updatedAt: now, observation: 'Porte ouverte' }],
@@ -362,8 +377,7 @@ describe('LOT D — Durcissement sécurité, stockage chiffré, PWA & câblage',
       });
       expect(push1.status).toBe(200);
       const p1 = await push1.json();
-      expect(p1.accepted).toBe(2);
-      expect(p1.versions['PST-DKR-900']).toBe(1);
+      expect(p1.accepted).toBe(1);
 
       // La réception injectée par l'agent est ignorée
       const wsAdmin1 = await (await fetch(`${base}/api/workspace`, { headers: { Authorization: `Bearer ${adminTok}` } })).json();
@@ -417,7 +431,7 @@ describe('LOT D — Durcissement sécurité, stockage chiffré, PWA & câblage',
 
       const stale = await (await fetch(`${base}/api/sync/push`, {
         method: 'POST',
-        headers: { Authorization: `Bearer ${dakarTok}`, 'Content-Type': 'application/json' },
+        headers: { Authorization: `Bearer ${posteDkrTok}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ entities: [{ id: 'PST-DKR-900', code: 'PST-DKR-900', type: 'POSTE_HTA_BT', label: 'Stale v1', delegation: 'Dakar', lat: 14.68, lon: -17.45, version: 1, attrs: {} }] }),
       })).json();
       expect(stale.accepted).toBe(0);

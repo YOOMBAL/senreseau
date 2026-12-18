@@ -5,6 +5,7 @@ export type AuthRole =
   | 'AGENT_DEPART'
   | 'SUPERVISEUR_N1'
   | 'CONTROLEUR_SENELEC'
+  | 'LECTEUR_COPIL'
   | 'ADMIN_SIG';
 
 export type DelegationCode = 'Dakar' | 'DRCO' | 'DRCE' | 'DRN' | 'DRS';
@@ -445,7 +446,15 @@ export interface UserSession {
   fullName: string;
   role: AuthRole;
   delegation: DelegationCode | 'ALL';
-  equipeCode?: string;
+  sd?: string | null;
+  equipeCode?: string | null;
+  organization?: string | null;
+  jobTitle?: string | null;
+  wave?: string | null;
+  mustChangePassword?: boolean;
+  extraPermissions?: string[];
+  deniedPermissions?: string[];
+  permissions?: string[];
   token?: string | null;
   charterAccepted: boolean;
   charterAcceptedAt?: string | null;

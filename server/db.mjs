@@ -277,6 +277,17 @@ export class RgcsDatabase {
     this._ensureColumn('entities', 'coords_z_json', 'TEXT');
     this._ensureColumn('entities', 'photo_ids_json', 'TEXT');
     this._ensureColumn('entities', 'terminal_links_json', 'TEXT');
+    this._ensureColumn('users', 'sd', 'TEXT');
+    this._ensureColumn('users', 'organization', 'TEXT');
+    this._ensureColumn('users', 'job_title', 'TEXT');
+    this._ensureColumn('users', 'wave', 'TEXT');
+    this._ensureColumn('users', 'must_change_password', 'INTEGER NOT NULL DEFAULT 0');
+    this._ensureColumn('users', 'extra_permissions_json', 'TEXT');
+    this._ensureColumn('users', 'denied_permissions_json', 'TEXT');
+    this._ensureColumn('users', 'updated_at', 'TEXT');
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_users_role_del ON users(role, delegation);');
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_users_wave ON users(wave);');
+    this.db.exec("UPDATE users SET wave = 'DEMO' WHERE wave IS NULL AND username IN ('agent.dakar','agent.poste.dkr','sup.n1','controleur.senelec','lecteur.copil','admin.sig');");
   }
 
   _ensureColumn(table, column, typeSql) {
@@ -356,6 +367,35 @@ export class RgcsDatabase {
     throw lastErr;
   }
 
+  _rowToUser(r, includeSecret = false) {
+    if (!r) return null;
+    const parseArr = (v) => {
+      if (!v) return [];
+      try { const a = JSON.parse(v); return Array.isArray(a) ? a : []; } catch { return []; }
+    };
+    const out = {
+      username: r.username,
+      fullName: r.full_name,
+      role: r.role,
+      delegation: r.delegation,
+      sd: r.sd || null,
+      equipeCode: r.equipe_code || null,
+      organization: r.organization || null,
+      jobTitle: r.job_title || null,
+      wave: r.wave || null,
+      mustChangePassword: Boolean(r.must_change_password),
+      extraPermissions: parseArr(r.extra_permissions_json),
+      deniedPermissions: parseArr(r.denied_permissions_json),
+      charterAccepted: Boolean(r.charter_accepted),
+      charterAcceptedAt: r.charter_accepted_at || null,
+      revoked: Boolean(r.revoked),
+      createdAt: r.created_at || null,
+      updatedAt: r.updated_at || null,
+    };
+    if (includeSecret) out.passwordHash = r.password_hash;
+    return out;
+  }
+
   _seedDemoUsers() {
     if (process.env.NODE_ENV === 'production' || process.env.RGCS_ALLOW_DEMO_USERS === 'false') return;
     const count = this.db.prepare('SELECT COUNT(*) as c FROM users').get().c;
@@ -364,16 +404,31 @@ export class RgcsDatabase {
     if (!seed.length) return;
     const now = new Date().toISOString();
     const ins = this.db.prepare(
-      'INSERT OR IGNORE INTO users (username, full_name, role, delegation, equipe_code, password_hash, charter_accepted, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?)'
+      'INSERT OR IGNORE INTO users (username, full_name, role, delegation, sd, equipe_code, organization, job_title, wave, must_change_password, password_hash, charter_accepted, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?)'
     );
     this.runInTransaction(() => {
       for (const u of seed) {
-        ins.run(u.username, u.fullName, u.role, u.delegation, u.equipeCode, hashPassword(u.password), now);
+        ins.run(u.username, u.fullName, u.role, u.delegation, u.sd || null, u.equipeCode || null, u.organization || null, u.jobTitle || null, u.wave || 'DEMO', hashPassword(u.password), now, now);
       }
     });
   }
 
-  createUser({ username, fullName, role, delegation = 'Dakar', equipeCode = null, password }) {
+  createUser({
+    username,
+    fullName,
+    role,
+    delegation = 'Dakar',
+    sd = null,
+    equipeCode = null,
+    organization = null,
+    jobTitle = null,
+    wave = null,
+    mustChangePassword = false,
+    extraPermissions = [],
+    deniedPermissions = [],
+    revoked = false,
+    password,
+  }) {
     const clean = String(username || '').trim();
     if (!clean || !password || String(password).length < 8) {
       throw new Error('Identifiant requis et mot de passe de 8 caractères minimum.');
@@ -384,42 +439,125 @@ export class RgcsDatabase {
     const now = new Date().toISOString();
     this.db
       .prepare(
-        'INSERT INTO users (username, full_name, role, delegation, equipe_code, password_hash, charter_accepted, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?)'
+        `INSERT INTO users (
+          username, full_name, role, delegation, sd, equipe_code, organization, job_title, wave,
+          must_change_password, extra_permissions_json, denied_permissions_json,
+          password_hash, charter_accepted, revoked, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`
       )
-      .run(clean, String(fullName || clean).trim(), role, delegation, equipeCode, hashPassword(password), now);
-    return { username: clean, fullName: String(fullName || clean).trim(), role, delegation, equipeCode, charterAccepted: false, revoked: false, createdAt: now };
+      .run(
+        clean,
+        String(fullName || clean).trim(),
+        role,
+        delegation,
+        sd || null,
+        equipeCode || null,
+        organization || null,
+        jobTitle || null,
+        wave || null,
+        mustChangePassword ? 1 : 0,
+        Array.isArray(extraPermissions) && extraPermissions.length ? JSON.stringify(extraPermissions) : null,
+        Array.isArray(deniedPermissions) && deniedPermissions.length ? JSON.stringify(deniedPermissions) : null,
+        hashPassword(password),
+        revoked ? 1 : 0,
+        now,
+        now
+      );
+    return this._rowToUser(this.db.prepare('SELECT * FROM users WHERE username = ?').get(clean), false);
+  }
+
+  updateUser(username, patch = {}) {
+    const clean = String(username || '').trim();
+    const cur = this.getUser(clean);
+    if (!cur) throw new Error(`Compte ${clean} introuvable.`);
+    const now = new Date().toISOString();
+    const next = {
+      fullName: patch.fullName !== undefined ? String(patch.fullName).trim() : cur.fullName,
+      role: patch.role !== undefined ? patch.role : cur.role,
+      delegation: patch.delegation !== undefined ? patch.delegation : cur.delegation,
+      sd: patch.sd !== undefined ? (patch.sd || null) : cur.sd,
+      equipeCode: patch.equipeCode !== undefined ? (patch.equipeCode || null) : cur.equipeCode,
+      organization: patch.organization !== undefined ? (patch.organization || null) : cur.organization,
+      jobTitle: patch.jobTitle !== undefined ? (patch.jobTitle || null) : cur.jobTitle,
+      wave: patch.wave !== undefined ? (patch.wave || null) : cur.wave,
+      mustChangePassword: patch.mustChangePassword !== undefined ? Boolean(patch.mustChangePassword) : cur.mustChangePassword,
+      extraPermissions: patch.extraPermissions !== undefined ? (Array.isArray(patch.extraPermissions) ? patch.extraPermissions : []) : cur.extraPermissions,
+      deniedPermissions: patch.deniedPermissions !== undefined ? (Array.isArray(patch.deniedPermissions) ? patch.deniedPermissions : []) : cur.deniedPermissions,
+      revoked: patch.revoked !== undefined ? Boolean(patch.revoked) : cur.revoked,
+    };
+    this.db
+      .prepare(
+        `UPDATE users SET
+          full_name = ?, role = ?, delegation = ?, sd = ?, equipe_code = ?,
+          organization = ?, job_title = ?, wave = ?, must_change_password = ?,
+          extra_permissions_json = ?, denied_permissions_json = ?, revoked = ?, updated_at = ?
+        WHERE username = ?`
+      )
+      .run(
+        next.fullName, next.role, next.delegation, next.sd, next.equipeCode,
+        next.organization, next.jobTitle, next.wave, next.mustChangePassword ? 1 : 0,
+        next.extraPermissions.length ? JSON.stringify(next.extraPermissions) : null,
+        next.deniedPermissions.length ? JSON.stringify(next.deniedPermissions) : null,
+        next.revoked ? 1 : 0, now, clean
+      );
+    if (patch.password) {
+      if (String(patch.password).length < 8) throw new Error('Mot de passe de 8 caractères minimum.');
+      this.setUserPassword(clean, patch.password, patch.mustChangePassword !== false);
+    }
+    return this._rowToUser(this.db.prepare('SELECT * FROM users WHERE username = ?').get(clean), false);
+  }
+
+  setUserPassword(username, newPassword, mustChangePassword = false) {
+    if (!newPassword || String(newPassword).length < 8) {
+      throw new Error('Mot de passe de 8 caractères minimum.');
+    }
+    const now = new Date().toISOString();
+    this.db
+      .prepare('UPDATE users SET password_hash = ?, must_change_password = ?, updated_at = ? WHERE username = ?')
+      .run(hashPassword(newPassword), mustChangePassword ? 1 : 0, now, username);
+  }
+
+  setWaveRevoked(wave, revoked) {
+    const now = new Date().toISOString();
+    const info = this.db
+      .prepare('UPDATE users SET revoked = ?, updated_at = ? WHERE wave = ?')
+      .run(revoked ? 1 : 0, now, String(wave || ''));
+    return Number(info?.changes || 0);
   }
 
   getUser(username) {
     const r = this.db.prepare('SELECT * FROM users WHERE username = ?').get(username);
-    if (!r) return null;
-    return {
-      username: r.username,
-      fullName: r.full_name,
-      role: r.role,
-      delegation: r.delegation,
-      equipeCode: r.equipe_code,
-      passwordHash: r.password_hash,
-      charterAccepted: Boolean(r.charter_accepted),
-      charterAcceptedAt: r.charter_accepted_at,
-      revoked: Boolean(r.revoked),
-    };
+    return this._rowToUser(r, true);
   }
 
-  listUsers() {
-    return this.db
-      .prepare('SELECT username, full_name, role, delegation, equipe_code, charter_accepted, charter_accepted_at, revoked, created_at FROM users ORDER BY username')
-      .all()
-      .map((r) => ({
-        username: r.username,
-        fullName: r.full_name,
-        role: r.role,
-        delegation: r.delegation,
-        equipeCode: r.equipe_code,
-        charterAccepted: Boolean(r.charter_accepted),
-        charterAcceptedAt: r.charter_accepted_at,
-        revoked: Boolean(r.revoked),
-      }));
+  listUsers(filters = null) {
+    if (!filters) {
+      return this.db
+        .prepare('SELECT * FROM users ORDER BY username')
+        .all()
+        .map((r) => this._rowToUser(r, false));
+    }
+    const where = [];
+    const params = [];
+    if (filters.role && filters.role !== 'ALL') { where.push('role = ?'); params.push(filters.role); }
+    if (filters.delegation && filters.delegation !== 'ALL') { where.push('delegation = ?'); params.push(filters.delegation); }
+    if (filters.wave && filters.wave !== 'ALL') { where.push('wave = ?'); params.push(filters.wave); }
+    if (filters.status === 'active') { where.push('revoked = 0'); }
+    else if (filters.status === 'revoked') { where.push('revoked = 1'); }
+    if (filters.search) {
+      const q = `%${String(filters.search).trim().toLowerCase()}%`;
+      where.push('(LOWER(username) LIKE ? OR LOWER(full_name) LIKE ? OR LOWER(COALESCE(equipe_code, \'\')) LIKE ? OR LOWER(COALESCE(sd, \'\')) LIKE ?)');
+      params.push(q, q, q, q);
+    }
+    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const total = this.db.prepare(`SELECT COUNT(*) AS c FROM users ${whereSql}`).get(...params).c;
+    const limit = filters.limit ? Math.min(2000, Math.max(1, Number(filters.limit))) : 5000;
+    const offset = filters.offset ? Math.max(0, Number(filters.offset)) : 0;
+    const rows = this.db
+      .prepare(`SELECT * FROM users ${whereSql} ORDER BY username LIMIT ? OFFSET ?`)
+      .all(...params, limit, offset)
+      .map((r) => this._rowToUser(r, false));
+    return { users: rows, total, limit, offset, hasMore: offset + rows.length < total };
   }
 
   acceptCharter(username) {

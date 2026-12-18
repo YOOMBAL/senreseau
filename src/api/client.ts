@@ -120,6 +120,31 @@ export interface PosteSummaryItem {
   updatedAt: string;
 }
 
+export type AdminUserRecord = Omit<UserSession, 'token' | 'mode' | 'deviceId'> & {
+  revoked: boolean;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+};
+
+export interface RolesCatalogResponse {
+  roles: {
+    code: AuthRole;
+    label: string;
+    shortLabel: string;
+    organization: string;
+    description: string;
+    requiresSingleDelegation: boolean;
+    allowedEntityTypes: string[];
+    permissions: string[];
+    limits: string[];
+    custom?: boolean;
+  }[];
+  permissions: Record<string, string>;
+  delegations: string[];
+  posteEntityTypes: string[];
+  departEntityTypes: string[];
+}
+
 export const apiClient = {
   health: () => apiFetch<{
     status: string;
@@ -148,17 +173,73 @@ export const apiClient = {
       token,
     }),
 
+  changePassword: (token: string, currentPassword: string, newPassword: string) =>
+    apiFetch<{ ok: boolean; mustChangePassword: boolean }>('/api/auth/change-password', {
+      method: 'POST',
+      token,
+      body: { currentPassword, newPassword },
+    }),
+
+  getRolesCatalog: (token: string) =>
+    apiFetch<RolesCatalogResponse>('/api/auth/roles', { token }),
+
   listUsers: (token: string) =>
-    apiFetch<{ users: (Omit<UserSession, 'token' | 'mode' | 'deviceId'> & { revoked: boolean })[] }>('/api/auth/users', { token }),
+    apiFetch<{ users: AdminUserRecord[]; total?: number }>('/api/auth/users', { token }),
 
   createUser: (
     token: string,
-    body: { username: string; fullName: string; role: AuthRole; delegation: DelegationCode | 'ALL'; equipeCode?: string; password: string }
+    body: {
+      username: string;
+      fullName: string;
+      role: AuthRole;
+      delegation: DelegationCode | 'ALL';
+      sd?: string;
+      equipeCode?: string;
+      organization?: string;
+      jobTitle?: string;
+      wave?: string;
+      mustChangePassword?: boolean;
+      extraPermissions?: string[];
+      deniedPermissions?: string[];
+      password: string;
+    }
   ) =>
-    apiFetch<{ user: Omit<UserSession, 'token' | 'mode' | 'deviceId'> & { revoked: boolean } }>('/api/auth/users', {
+    apiFetch<{ user: AdminUserRecord }>('/api/auth/users', {
       method: 'POST',
       token,
       body,
+    }),
+
+  updateUser: (
+    token: string,
+    username: string,
+    body: Partial<{
+      fullName: string;
+      role: AuthRole;
+      delegation: DelegationCode | 'ALL';
+      sd: string | null;
+      equipeCode: string | null;
+      organization: string | null;
+      jobTitle: string | null;
+      wave: string | null;
+      revoked: boolean;
+      mustChangePassword: boolean;
+      extraPermissions: string[];
+      deniedPermissions: string[];
+      password: string;
+    }>
+  ) =>
+    apiFetch<{ user: AdminUserRecord }>(`/api/auth/users/${encodeURIComponent(username)}`, {
+      method: 'PUT',
+      token,
+      body,
+    }),
+
+  setWaveRevoked: (token: string, wave: string, revoked: boolean) =>
+    apiFetch<{ ok: boolean; wave: string; revoked: boolean; updated: number }>('/api/auth/users/wave', {
+      method: 'POST',
+      token,
+      body: { wave, revoked },
     }),
 
   revokeUser: (token: string, username: string, revoked = true) =>

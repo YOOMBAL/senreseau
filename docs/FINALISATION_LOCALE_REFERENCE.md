@@ -1,7 +1,7 @@
 # Document de référence — Finalisation locale & mise en production
 
 **Projet :** RGCS Field Collector — Senelec (Lot 2)  
-**Version de base :** `2.2.0` (Lots A, B, C, D durcissement, E évolutions v2.1, F montée en charge nationale)  
+**Version de base :** `2.3.0` (Lots A, B, C, D durcissement, E évolutions v2.1, F montée en charge nationale, G RBAC strict & comptes)  
 **Branche Git :** `arena/92afabf9-senreseau`  
 **Objet :** Suivi exact de ce qui est **déjà terminé et testé** dans le dépôt (y compris la **capacité réelle au-delà de 2,3 M clients**) versus les **seuls éléments restant à finaliser en local** (exécution Docker/PostGIS/MinIO/GDAL réelle, portail ArcGIS Senelec, tuiles hors-ligne réelles, compilation Android 10", tests navigateur/matériel et ateliers Senelec).
 
@@ -141,6 +141,16 @@ Toutes les évolutions fonctionnelles complémentaires précédemment hors péri
   - **Stockage photos & ArcGIS REST** : `server/storage.mjs` sharding 2 niveaux SHA-256 (`ab/cd/<id>.bin`, compatibilité fichiers plats) + client **S3 / MinIO AWS SigV4 natif** sans dépendance externe ; `server/arcgisSync.mjs` pagination étendue (`maxPages=10000`, `startOffset`, `hasMore`) et découpage automatique `applyArcGisEdits` (`batchSize=500`).
   - **Client terrain zéro ralentissement** : `generateEntityId` en O(1) amorti sans plafond `99 999` + isolation `deviceTag` par tablette hors-ligne ; `normalizedDb.ts` connexion IDB partagée, clé PBKDF2 AES-GCM 256 mise en cache et écritures strictement incrémentales (diff par référence) ; `src/api/client.ts` retry backoff (`429/502/503/504`) et Bloom conditionnel ; `src/App.tsx` upload photos parallèle borné (×5), push delta par lots de 500, pull paginé/delta/poste (2 000/page), purge automatique des blobs photo synchronisés au-delà de 200, liste postes paginée (100 + chargement à la demande) avec `useDeferredValue`, mémoïsation des traces ; `FieldMap.tsx` culling viewport Leaflet 2D (plafond 2 000 marqueurs) ; `CrmReconciliationPanel.tsx` import par lots de 5 000 et réconciliation SQL paginée côté serveur (repli local hors-ligne).
   - *Note sur `FIN-01` / `FIN-02`* : le code `PgRgcsDatabase` et le client S3 SigV4 sont désormais implémentés et vérifiés par mocks unitaires/HTTP (`tests/lotF.scale_concurrency.test.ts`), seule l'exécution contre une instance PostgreSQL/PostGIS et MinIO/S3 réelle reste à valider lors du déploiement local (`docker compose up -d`).
+- **RBAC strict, extensible & provisionnement déclaratif des comptes (Lot G — terminé, `v2.3.0`) :**
+  - **Registre centralisé & 6ᵉ rôle `LECTEUR_COPIL`** : `server/roles.mjs` (miroir typé `src/domain/roles.ts`) expose 6 rôles (`AGENT_POSTE`, `AGENT_DEPART`, `SUPERVISEUR_N1`, `CONTROLEUR_SENELEC`, `LECTEUR_COPIL`, `ADMIN_SIG`) et **25 permissions atomiques** via `GET /api/auth/roles`.
+  - **Verrous serveur stricts** (`server/index.mjs`) :
+    - Cloisonnement par **type d'objet** dans `POST /api/sync/push` (création, mise à jour et suppression) : `AGENT_DEPART` bloqué sur `POSTE_HTA_BT`/`TRANSFORMATEUR`/`TABLEAU_BT`/`DEPART_BT`, `AGENT_POSTE` bloqué sur les 8 types Départ, `CONTROLEUR_SENELEC` bloqué sur toute écriture d'entité terrain et sur `POST /api/photos` (le contrôle anti-téléphone CDP reste prioritaire).
+    - Séparation lecture / écriture : `crm:read` vs `crm:import` et `arcgis:read` vs `arcgis:push` (`CONTROLEUR_SENELEC` reste autorisé en consultation CRM et test/schéma/pull ArcGIS, bloqué en HTTP `403` sur import CRM et push/attachment/replica ArcGIS).
+    - `LECTEUR_COPIL` : lecture seule stricte (`403` sur `sync/push`, `photos`, `crm/import`, `arcgis/*`, `n1/validate`, `receptions/transition`, `workforce` POST/PUT, `users`, `mdm`).
+    - Interdiction de `delegation: 'ALL'` pour `AGENT_POSTE` et `AGENT_DEPART` (`POST`/`PUT /api/auth/users` et CLI).
+  - **Extensibilité sans redéveloppement & gestion des comptes** : `extraPermissions` / `deniedPermissions` par compte, chargement optionnel de rôles personnalisés via `RGCS_EXTRA_ROLES_FILE` (exemple `config/extra-roles.example.json`), métadonnées (`sd`, `organization`, `jobTitle`, `wave`, `mustChangePassword`) migrées sur SQLite & PostGIS, rotation de mot de passe (`POST /api/auth/change-password`), édition (`PUT /api/auth/users/:username`), activation/désactivation par vague (`POST /api/auth/users/wave`), et console d'administration paginée/filtrable avec matrice RBAC dans `ArcGisConnector.tsx`.
+  - **Référentiel déclaratif & 338 comptes provisionnés** : `config/accounts-roster.json` (sans mot de passe), catalogue éditable `config/accounts-catalog.csv` (sans mot de passe) et CLI idempotent `scripts/provision-roster.mjs` (SQLite & PostGIS) — **302 comptes actifs** (`M5-M9-BASE` : 36 Poste, 240 Départ, 10 Sup N1 régionaux, 2 Coord nationales, 3 Admin SIG = 291 PROQUELEC + 7 Contrôleurs Senelec + 4 Lecteurs COPIL) + **36 comptes Départ en réserve** (`M10-M12-RENFORT`, `revoked: true`). Mots de passe initiaux aléatoires (16 car. CSPRNG, `mustChangePassword: true`) écrits exclusivement dans `server/data/initial-credentials.csv` (`chmod 600`, ignoré par Git).
+  - *Note sur `FIN-06` / `FIN-07`* : les 338 comptes officiels sont provisionnés dans la base locale ; en production, exécuter `npm run roster:provision` sur PostGIS avec `RGCS_ALLOW_DEMO_USERS=false` (ou `--purge-demo`), importer les vrais noms via `--csv ... --update-meta` et distribuer les mots de passe initiaux de façon individuelle et sécurisée.
 
 ---
 
@@ -190,9 +200,11 @@ Toutes les évolutions fonctionnelles complémentaires précédemment hors péri
 
 ### Commandes de vérification
 ```bash
-npm run check                                       # tsc + vitest (47 tests, Lots A–F) + vite build
+npm run check                                       # tsc + vitest (53 tests, Lots A–G) + vite build
 node --check server/*.mjs scripts/*.mjs             # syntaxe Node backend & CLI
 bash -n infra/gdal/export_gdb.sh                    # syntaxe script GDAL
+npm run roster:provision                            # provisionner les 338 comptes (idempotent, SQLite ou DATABASE_URL)
+npm run roster:catalog                              # exporter config/accounts-catalog.csv (sans mot de passe)
 npm run server:cluster                              # API multi-cœurs (RGCS_WORKERS)
 docker compose up -d --build && docker compose ps   # stack locale (PostGIS + MinIO + API cluster)
 docker compose exec postgis psql -U rgcs_admin -d rgcs -c "\dt"

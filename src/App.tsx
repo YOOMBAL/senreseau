@@ -48,6 +48,7 @@ import { SmartFormRenderer } from './components/SmartFormRenderer';
 import { UtilityNetworkPanel } from './components/UtilityNetworkPanel';
 import { WorkforcePanel } from './components/WorkforcePanel';
 import { SerialBloomFilter } from './domain/bloomFilter';
+import { sessionHasPermission } from './domain/roles';
 import {
   ANOMALY_CIRCUITS,
   AUTH_ROLE_LABELS,
@@ -551,6 +552,18 @@ export default function App() {
     }
     if (!activeSession.token) {
       showToast('Connectez-vous au backend JWT (bouton compte) pour synchroniser vers le serveur.', 'info');
+      return;
+    }
+    if (!sessionHasPermission(activeSession, 'sync:push') && !sessionHasPermission(activeSession, 'n3:decide') && !sessionHasPermission(activeSession, 'workforce:manage')) {
+      setIsSyncing(true);
+      setSyncProgress('Actualisation lecture seule…');
+      try {
+        await handlePullServer(activeSession.token, true);
+        showToast('Profil en lecture seule : données serveur actualisées (aucun envoi sortant).', 'info');
+      } finally {
+        setIsSyncing(false);
+        setSyncProgress('');
+      }
       return;
     }
     const tok = activeSession.token;
@@ -1314,16 +1327,20 @@ export default function App() {
               <BarChart3 className="w-4 h-4" /> COPIL & Reporting (M1–M13)
             </button>
             <button type="button" onClick={() => setAdminTab('arcgis')} className={`px-4 py-2 rounded-xl text-xs font-extrabold flex items-center gap-1.5 ${adminTab === 'arcgis' ? 'bg-slate-900 text-white' : 'bg-white border border-slate-300 text-slate-700'}`}>
-              <Server className="w-4 h-4" /> ArcGIS REST / Exports / Sécurité
+              <Server className="w-4 h-4" /> {sessionHasPermission(activeSession, 'arcgis:read') ? 'ArcGIS REST / Exports / Sécurité' : 'Exports / Audit / Rôles'}
             </button>
-            <button type="button" onClick={() => setAdminTab('workforce')} className={`px-4 py-2 rounded-xl text-xs font-extrabold flex items-center gap-1.5 ${adminTab === 'workforce' ? 'bg-slate-900 text-white' : 'bg-white border border-slate-300 text-slate-700'}`}>
-              <ClipboardList className="w-4 h-4" /> Workforce ({(ws.assignments || []).length})
-            </button>
-            <button type="button" onClick={() => setAdminTab('crm')} className={`px-4 py-2 rounded-xl text-xs font-extrabold flex items-center gap-1.5 ${adminTab === 'crm' ? 'bg-slate-900 text-white' : 'bg-white border border-slate-300 text-slate-700'}`}>
-              <GitCompare className="w-4 h-4" /> CRM H2MC ({(ws.crmRecords || []).length})
-            </button>
+            {(sessionHasPermission(activeSession, 'workforce:manage') || sessionHasPermission(activeSession, 'workforce:update_own')) && (
+              <button type="button" onClick={() => setAdminTab('workforce')} className={`px-4 py-2 rounded-xl text-xs font-extrabold flex items-center gap-1.5 ${adminTab === 'workforce' ? 'bg-slate-900 text-white' : 'bg-white border border-slate-300 text-slate-700'}`}>
+                <ClipboardList className="w-4 h-4" /> Workforce ({(ws.assignments || []).length})
+              </button>
+            )}
+            {sessionHasPermission(activeSession, 'crm:read') && (
+              <button type="button" onClick={() => setAdminTab('crm')} className={`px-4 py-2 rounded-xl text-xs font-extrabold flex items-center gap-1.5 ${adminTab === 'crm' ? 'bg-slate-900 text-white' : 'bg-white border border-slate-300 text-slate-700'}`}>
+                <GitCompare className="w-4 h-4" /> CRM H2MC ({(ws.crmRecords || []).length})
+              </button>
+            )}
           </div>
-          {adminTab === 'workforce' ? (
+          {adminTab === 'workforce' && (sessionHasPermission(activeSession, 'workforce:manage') || sessionHasPermission(activeSession, 'workforce:update_own')) ? (
             <WorkforcePanel
               assignments={ws.assignments || []}
               entities={ws.entities}
@@ -1337,21 +1354,21 @@ export default function App() {
                 } else if (lat && lon) {
                   flyTo(lat, lon, 16);
                 }
-                setActiveRole('poste');
+                if (sessionHasPermission(activeSession, 'ui:poste')) setActiveRole('poste');
               }}
             />
-          ) : adminTab === 'crm' ? (
+          ) : adminTab === 'crm' && sessionHasPermission(activeSession, 'crm:read') ? (
             <CrmReconciliationPanel
               crmRecords={ws.crmRecords || []}
               entities={ws.entities}
               actor={activeSession.username}
               authToken={activeSession.token}
-              canImport={['SUPERVISEUR_N1', 'CONTROLEUR_SENELEC', 'ADMIN_SIG'].includes(activeSession.role)}
+              canImport={sessionHasPermission(activeSession, 'crm:import')}
               onImportCrm={(recs, _stats, alreadyUploaded) => void handleImportCrm(recs, alreadyUploaded)}
               onFocusEntity={(ent) => {
                 setSelectedEntityId(ent.id);
                 flyTo(ent.lat, ent.lon, 18);
-                setActiveRole('depart');
+                if (sessionHasPermission(activeSession, 'ui:depart')) setActiveRole('depart');
               }}
               onToast={showToast}
             />
@@ -2085,12 +2102,18 @@ export default function App() {
         onAuthenticated={(next) => {
           setSession(next);
           try { localStorage.setItem('rgcs_session_v2', JSON.stringify(next)); } catch { /* ignore */ }
-          setShowAuthModal(false);
+          if (!next.mustChangePassword) setShowAuthModal(false);
+          else setShowAuthModal(true);
           const firstAllowed = ROLES.find((r) => r.allowedAuthRoles.includes(next.role));
           if (!ROLES.find((r) => r.id === activeRole)?.allowedAuthRoles.includes(next.role) && firstAllowed) {
             setActiveRole(firstAllowed.id);
           }
-          showToast(`Connecté : ${next.username} (${next.mode === 'BACKEND' ? 'JWT' : 'local'}).`, 'success');
+          showToast(
+            next.mustChangePassword
+              ? `Connecté (${next.username}) — veuillez modifier votre mot de passe initial.`
+              : `Connecté : ${next.username} (${next.mode === 'BACKEND' ? 'JWT' : 'local'}).`,
+            next.mustChangePassword ? 'info' : 'success'
+          );
           if (next.token) {
             void handlePullServer(next.token, true);
           }

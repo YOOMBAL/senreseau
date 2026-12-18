@@ -20,6 +20,7 @@ const LOCAL_PROFILES: { username: string; fullName: string; role: AuthRole }[] =
   { username: 'agent.poste.dkr', fullName: 'Agent Poste Dakar', role: 'AGENT_POSTE' },
   { username: 'sup.n1', fullName: 'SUP-01 · Mamadou Diop (PROQUELEC)', role: 'SUPERVISEUR_N1' },
   { username: 'controleur.senelec', fullName: 'Contrôleur N2/N3 (Senelec)', role: 'CONTROLEUR_SENELEC' },
+  { username: 'lecteur.copil', fullName: 'Lecteur COPIL / Direction', role: 'LECTEUR_COPIL' },
   { username: 'admin.sig', fullName: 'Administrateur SIG / DSI', role: 'ADMIN_SIG' },
 ];
 
@@ -29,6 +30,10 @@ export function AuthModal({ open, session, deviceId, backendReachable, allowOffl
   const [charterChecked, setCharterChecked] = useState(Boolean(session?.charterAccepted));
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+  const [showPwForm, setShowPwForm] = useState(Boolean(session?.mustChangePassword));
+  const [curPw, setCurPw] = useState('');
+  const [newPw, setNewPw] = useState('');
+  const [pwMsg, setPwMsg] = useState('');
 
   if (!open) return null;
 
@@ -198,6 +203,49 @@ export function AuthModal({ open, session, deviceId, backendReachable, allowOffl
             En environnement sandbox local, le mot de passe est défini par la variable serveur <code className="font-mono">RGCS_DEMO_PASSWORD</code>. Désactivé en production (<code className="font-mono">RGCS_ALLOW_DEMO_USERS=false</code>).
           </p>
         </form>
+
+        {session?.token && (
+          <div className="px-5 pb-5 border-t border-slate-200 pt-3 space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-extrabold text-slate-700">
+                Rotation du mot de passe ({session.username})
+                {session.mustChangePassword && (
+                  <span className="ml-2 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px]">Changement requis</span>
+                )}
+              </span>
+              <button type="button" onClick={() => setShowPwForm((v) => !v)} className="text-[11px] font-bold text-blue-700 underline">
+                {showPwForm ? 'Masquer' : 'Modifier mon mot de passe'}
+              </button>
+            </div>
+            {(showPwForm || session.mustChangePassword) && (
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <input type="password" value={curPw} onChange={(e) => setCurPw(e.target.value)} placeholder="Mot de passe actuel" className="px-2.5 py-1.5 rounded border border-slate-300 text-xs" />
+                <input type="password" value={newPw} onChange={(e) => setNewPw(e.target.value)} placeholder="Nouveau (≥8 car.)" className="px-2.5 py-1.5 rounded border border-slate-300 text-xs" />
+                <button
+                  type="button"
+                  disabled={loading || !curPw || newPw.length < 8}
+                  onClick={async () => {
+                    setError(''); setPwMsg(''); setLoading(true);
+                    try {
+                      await apiClient.changePassword(session.token!, curPw, newPw);
+                      setCurPw(''); setNewPw(''); setShowPwForm(false);
+                      setPwMsg('Mot de passe mis à jour avec succès.');
+                      onAuthenticated({ ...session, mustChangePassword: false });
+                    } catch (e) {
+                      setError((e as Error).message);
+                    } finally {
+                      setLoading(false);
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-bold disabled:opacity-40"
+                >
+                  Valider
+                </button>
+              </div>
+            )}
+            {pwMsg && <div className="text-xs font-bold text-emerald-700">{pwMsg}</div>}
+          </div>
+        )}
       </div>
     </div>
   );

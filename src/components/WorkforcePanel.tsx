@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { Calendar, CheckCircle2, ClipboardList, MapPin, Play, Plus, AlertTriangle, User } from 'lucide-react';
 import { DELEGATIONS } from '../domain/constants';
+import { sessionHasPermission } from '../domain/roles';
 import type {
   DelegationCode,
   NetworkEntity,
@@ -40,7 +41,7 @@ export function WorkforcePanel({
   onCreateOrUpdate,
   onFocusPoste,
 }: WorkforcePanelProps) {
-  const isSupervisor = ['SUPERVISEUR_N1', 'CONTROLEUR_SENELEC', 'ADMIN_SIG'].includes(session.role);
+  const isSupervisor = sessionHasPermission(session, 'workforce:manage');
   const [statusFilter, setStatusFilter] = useState<'ALL' | WorkforceStatus>('ALL');
   const [onlyMine, setOnlyMine] = useState(!isSupervisor);
   const [title, setTitle] = useState('');
