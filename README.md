@@ -45,6 +45,4 @@ npx cap sync android
 ```
 
 ## Limites matérielles / externes (hors sandbox)
-- La compilation de l'APK/AAB Android, l'accès radio réel GNSS L1/L5 Bluetooth et les droits *Device Owner* MDM requièrent Android Studio / Gradle et une tablette Android 13+ physique (les plugins Kotlin et le pont TypeScript sont fournis prêts à compiler).
-- L'export **FileGDB (`.gdb`)** requiert `ogr2ogr` (fourni via le service `gdal` dans `docker-compose.yml` ; sur hôte sans GDAL, utiliser le **GeoPackage `.gpkg`** directement compatible ArcGIS Pro).
-- Les tuiles raster Esri `World_Street_Map` nécessitent une licence ArcGIS en usage commercial/production (et sont prévues en retraite en décembre 2029) ; pour le terrain, déployer des packs **MBTiles/PMTiles** ou tuiles vectorielles **Martin** depuis PostGIS.
+Le suivi complet et les spécifications d'exécution locale (18 chantiers priorisés `FIN-01` à `FIN-18` : PostGIS, MinIO/S3, GDAL, durcissement sécurité, ArcGIS OAuth2 PKCE, PMTiles/MBTiles, chiffrement IndexedDB, PWA, Android/Capacitor, GNSS/MDM et tests E2E) sont regroupés dans **[`docs/FINALISATION_LOCALE_REFERENCE.md`](docs/FINALISATION_LOCALE_REFERENCE.md)**.
