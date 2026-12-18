@@ -1,0 +1,510 @@
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  addArcGisAttachment,
+  applyArcGisEdits,
+  createArcGisReplica,
+  fetchArcGisLayerSchema,
+  fetchArcGisServiceInfo,
+  queryArcGisLayerAll,
+} from './arcgisSync.mjs';
+import { findPhoneInObject, hasAnyRole, signJwt, verifyJwt, verifyPassword } from './auth.mjs';
+import { RgcsDatabase } from './db.mjs';
+import { buildSerializedBloomFilter } from './dedup.mjs';
+import {
+  buildGeoPackageBuffer,
+  buildMbTilesBuffer,
+  entitiesToGeoJsonServer,
+  exportFileGeodatabaseViaGdal,
+} from './gis.mjs';
+import { createMockArcGisServer } from './mockArcgisServer.mjs';
+import { PhotoObjectStore } from './storage.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const EXPORT_ROLES = ['SUPERVISEUR_N1', 'CONTROLEUR_SENELEC', 'ADMIN_SIG'];
+const N1_ROLES = ['SUPERVISEUR_N1', 'ADMIN_SIG'];
+const N3_ROLES = ['CONTROLEUR_SENELEC', 'ADMIN_SIG'];
+
+function readBody(req, maxBytes = 25 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', (c) => {
+      total += c.length;
+      if (total > maxBytes) {
+        reject(new Error('Payload trop volumineux'));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+function sendJson(res, data, status = 200) {
+  const payload = JSON.stringify(data);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+  });
+  res.end(payload);
+}
+
+export function createApiServer(opts = {}) {
+  const dataDir = opts.dataDir || path.join(__dirname, 'data');
+  const dbPath = opts.dbPath || path.join(dataDir, 'rgcs.sqlite');
+  const db = new RgcsDatabase(dbPath);
+  const store = new PhotoObjectStore(opts.photosDir || path.join(dataDir, 'photos'));
+
+  // Optionnel : serveur ArcGIS mock embarqué pour démonstration locale (/api/arcgis/mock-url)
+  let mockArcgis = null;
+  let mockArcgisUrl = null;
+  const ensureMockArcgis = async () => {
+    if (mockArcgisUrl) return mockArcgisUrl;
+    mockArcgis = createMockArcGisServer({ maxRecordCount: 2 });
+    await new Promise((r) => mockArcgis.server.listen(0, '127.0.0.1', r));
+    const addr = mockArcgis.server.address();
+    mockArcgisUrl = `http://127.0.0.1:${addr.port}/FeatureServer`;
+    return mockArcgisUrl;
+  };
+
+  const authenticate = (req) => {
+    const auth = req.headers.authorization || '';
+    const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : null;
+    if (!token) return null;
+    const payload = verifyJwt(token);
+    if (!payload?.sub) return null;
+    const user = db.getUser(payload.sub);
+    if (!user || user.revoked) return null;
+    return user;
+  };
+
+  const server = http.createServer(async (req, res) => {
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, {
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+        'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+      });
+      return res.end();
+    }
+
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const pathname = url.pathname.replace(/\/+$/, '') || '/';
+
+    try {
+      // --- PUBLIC ---
+      if (pathname === '/api/health' && req.method === 'GET') {
+        return sendJson(res, {
+          status: 'ok',
+          service: 'rgcs-field-collector-api',
+          engine: db.engine,
+          entities: db.listEntities().length,
+          serials: db.listAllSerials().length,
+          timestamp: new Date().toISOString(),
+        });
+      }
+
+      if (pathname === '/api/auth/login' && req.method === 'POST') {
+        const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+        const user = db.getUser(String(body.username || '').trim());
+        if (!user || user.revoked || !verifyPassword(body.password || '', user.passwordHash)) {
+          return sendJson(res, { error: 'Identifiants invalides ou compte révoqué.' }, 401);
+        }
+        const token = signJwt({ sub: user.username, role: user.role, delegation: user.delegation });
+        db.appendAudit({
+          actor: user.username,
+          role: user.role,
+          action: 'LOGIN',
+          targetType: 'SESSION',
+          targetId: user.username,
+          summary: `Connexion nominative (${user.role}).`,
+          deviceId: body.deviceId || null,
+        });
+        return sendJson(res, {
+          token,
+          user: {
+            username: user.username,
+            fullName: user.fullName,
+            role: user.role,
+            delegation: user.delegation,
+            equipeCode: user.equipeCode,
+            charterAccepted: user.charterAccepted,
+            charterAcceptedAt: user.charterAcceptedAt,
+          },
+        });
+      }
+
+      // --- AUTHENTICATED ---
+      const user = authenticate(req);
+      if (!user) return sendJson(res, { error: 'Authentification nominative requise.' }, 401);
+
+      if (pathname === '/api/auth/me' && req.method === 'GET') {
+        return sendJson(res, {
+          username: user.username,
+          fullName: user.fullName,
+          role: user.role,
+          delegation: user.delegation,
+          equipeCode: user.equipeCode,
+          charterAccepted: user.charterAccepted,
+          charterAcceptedAt: user.charterAcceptedAt,
+        });
+      }
+
+      if (pathname === '/api/auth/charter' && req.method === 'POST') {
+        const at = db.acceptCharter(user.username);
+        db.appendAudit({
+          actor: user.username,
+          role: user.role,
+          action: 'CHARTER_SIGNED',
+          targetType: 'USER',
+          targetId: user.username,
+          summary: 'Signature électronique de la charte de confidentialité CDP Sénégal (§6.4).',
+        });
+        return sendJson(res, { charterAccepted: true, charterAcceptedAt: at });
+      }
+
+      if (pathname === '/api/auth/users' && req.method === 'GET') {
+        if (!hasAnyRole(user, ['ADMIN_SIG'])) return sendJson(res, { error: 'Accès réservé ADMIN_SIG.' }, 403);
+        return sendJson(res, { users: db.listUsers() });
+      }
+
+      if (pathname === '/api/auth/revoke' && req.method === 'POST') {
+        if (!hasAnyRole(user, ['ADMIN_SIG'])) return sendJson(res, { error: 'Accès réservé ADMIN_SIG.' }, 403);
+        const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+        db.revokeUser(body.username, body.revoked !== false);
+        db.appendAudit({
+          actor: user.username,
+          role: user.role,
+          action: body.revoked === false ? 'USER_RESTORED' : 'USER_REVOKED',
+          targetType: 'USER',
+          targetId: body.username,
+          summary: `Statut compte nominatif ${body.username} mis à jour.`,
+        });
+        return sendJson(res, { ok: true });
+      }
+
+      // Workspace snapshot pull
+      if (pathname === '/api/workspace' && req.method === 'GET') {
+        return sendJson(res, {
+          entities: db.listEntities({ delegation: user.delegation }),
+          photos: db.listPhotosMeta(),
+          anomalies: db.getKv('anomalies', []),
+          reserves: db.getKv('reserves', []),
+          risks: db.getKv('risks', []),
+          n1Validations: db.getN1Validations(),
+          receptions: db.getReceptions(),
+          qualityConfig: db.getKv('qualityConfig', null),
+          serverTime: new Date().toISOString(),
+        });
+      }
+
+      // Sync batch push (delta entities + server-side CDP phone ban + global serial check)
+      if (pathname === '/api/sync/push' && req.method === 'POST') {
+        const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+        const upserts = Array.isArray(body.entities) ? body.entities : [];
+        const deletes = Array.isArray(body.deleteIds) ? body.deleteIds : [];
+        const conflicts = [];
+        const rejected = [];
+        let accepted = 0;
+
+        for (const e of upserts) {
+          const phoneField = findPhoneInObject(e);
+          if (phoneField) {
+            rejected.push({ id: e.id, reason: `Numéro de téléphone interdit détecté (${phoneField}).` });
+            continue;
+          }
+          if (e.type === 'COMPTEUR' && e.attrs?.numeroSerie) {
+            const c = db.checkSerialConflict(e.attrs.numeroSerie, e.id);
+            if (c) conflicts.push({ id: e.id, serial: e.attrs.numeroSerie, existingEntityId: c.entity_id, delegation: c.delegation });
+          }
+          db.upsertEntity(e, user.username);
+          accepted += 1;
+        }
+        for (const id of deletes) {
+          db.deleteEntity(id);
+        }
+        if (Array.isArray(body.anomalies)) db.setKv('anomalies', body.anomalies);
+        if (Array.isArray(body.reserves)) db.setKv('reserves', body.reserves);
+        if (Array.isArray(body.risks)) db.setKv('risks', body.risks);
+        if (body.receptions && typeof body.receptions === 'object') {
+          for (const [k, v] of Object.entries(body.receptions)) db.setReception(k, v);
+        }
+        if (body.n1Validations && typeof body.n1Validations === 'object' && hasAnyRole(user, N1_ROLES)) {
+          for (const v of Object.values(body.n1Validations)) db.setN1Validation(v);
+        }
+
+        if (accepted > 0 || deletes.length > 0) {
+          db.appendAudit({
+            actor: user.username,
+            role: user.role,
+            action: 'SYNC_PUSH',
+            targetType: 'BATCH',
+            targetId: `${accepted}u/${deletes.length}d`,
+            summary: `Synchronisation : ${accepted} entité(s) enregistrée(s), ${deletes.length} suppression(s), ${conflicts.length} conflit(s) série, ${rejected.length} rejet(s).`,
+            deviceId: body.deviceId || null,
+          });
+        }
+        return sendJson(res, { accepted, deleted: deletes.length, conflicts, rejected, serverTime: new Date().toISOString() }, rejected.length && !accepted ? 400 : 200);
+      }
+
+      // Binary photo upload/download
+      if (pathname === '/api/photos' && req.method === 'POST') {
+        const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+        if (!body.id || !body.dataBase64) return sendJson(res, { error: 'id et dataBase64 requis.' }, 400);
+        const buf = Buffer.from(body.dataBase64, 'base64');
+        const mimeType = body.mimeType || 'image/jpeg';
+        const saved = await store.put(body.id, buf, mimeType);
+        db.savePhotoMeta({
+          id: body.id,
+          fileName: body.fileName || `${body.id}.jpg`,
+          capturedAt: body.capturedAt || new Date().toISOString(),
+          capturedBy: user.username,
+          mimeType,
+          sizeBytes: saved.sizeBytes,
+          lat: body.lat,
+          lon: body.lon,
+        });
+        return sendJson(res, { id: body.id, remoteUrl: `/api/photos/${encodeURIComponent(body.id)}`, sizeBytes: saved.sizeBytes });
+      }
+
+      const photoMatch = pathname.match(/^\/api\/photos\/([^/]+)$/);
+      if (photoMatch && req.method === 'GET') {
+        const item = await store.get(decodeURIComponent(photoMatch[1]));
+        if (!item) return sendJson(res, { error: 'Photo introuvable.' }, 404);
+        res.writeHead(200, { 'Content-Type': item.mimeType, 'Access-Control-Allow-Origin': '*' });
+        return res.end(item.buffer);
+      }
+
+      // N1 Validation per Poste
+      if (pathname === '/api/n1/validate' && req.method === 'POST') {
+        if (!hasAnyRole(user, N1_ROLES)) return sendJson(res, { error: 'Validation N1 réservée au Superviseur PROQUELEC.' }, 403);
+        const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+        const v = {
+          posteId: body.posteId,
+          delegation: body.delegation,
+          validated: Boolean(body.validated),
+          validatedAt: body.validated ? new Date().toISOString() : null,
+          supervisor: body.supervisor || user.fullName,
+          comment: body.comment || '',
+          blockingCount: Number(body.blockingCount || 0),
+        };
+        db.setN1Validation(v);
+        db.appendAudit({
+          actor: user.username,
+          role: user.role,
+          action: v.validated ? 'N1_VALIDATE' : 'N1_REVOKE',
+          targetType: 'POSTE_HTA_BT',
+          targetId: v.posteId,
+          summary: `N1 ${v.validated ? 'validé' : 'rouvert'} sur ${v.posteId}.`,
+        });
+        return sendJson(res, v);
+      }
+
+      // N2/N3 Reception transition
+      const recMatch = pathname.match(/^\/api\/receptions\/([^/]+)\/transition$/);
+      if (recMatch && req.method === 'POST') {
+        const posteId = decodeURIComponent(recMatch[1]);
+        const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+        if (['N3_DECISION', 'OPEN_LOT1'].includes(body.action) && !hasAnyRole(user, N3_ROLES)) {
+          return sendJson(res, { error: 'Action réservée au Contrôleur Senelec / ADMIN_SIG.' }, 403);
+        }
+        if (body.action === 'DELIVER_N2' && !hasAnyRole(user, [...N1_ROLES, ...N3_ROLES])) {
+          return sendJson(res, { error: 'Action non autorisée.' }, 403);
+        }
+        const record = body.record;
+        db.setReception(posteId, record);
+        db.appendAudit({
+          actor: user.username,
+          role: user.role,
+          action: `RECEPTION_${body.action}`,
+          targetType: 'POSTE_HTA_BT',
+          targetId: posteId,
+          summary: `Poste ${posteId} → ${record.status}${record.controle100Pct ? ' (Contrôle 100 %)' : ''}${record.ouvertLot1 ? ' [Lot 1 ANSD]' : ''}.`,
+        });
+        return sendJson(res, record);
+      }
+
+      // Dedup Bloom filter & instant check
+      if (pathname === '/api/dedup/bloom' && req.method === 'GET') {
+        const serials = db.listAllSerials();
+        return sendJson(res, buildSerializedBloomFilter(serials, 0.01));
+      }
+      if (pathname === '/api/dedup/check' && req.method === 'GET') {
+        const serial = url.searchParams.get('serial') || '';
+        const exclude = url.searchParams.get('exclude') || '';
+        const conflict = db.checkSerialConflict(serial, exclude);
+        return sendJson(res, { serial, exists: Boolean(conflict), conflict });
+      }
+
+      // Quality config JSON
+      if (pathname === '/api/config/quality' && req.method === 'PUT') {
+        if (!hasAnyRole(user, N1_ROLES)) return sendJson(res, { error: 'Réservé Superviseur / Admin.' }, 403);
+        const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+        db.setKv('qualityConfig', body);
+        db.appendAudit({
+          actor: user.username,
+          role: user.role,
+          action: 'UPDATE_QUALITY_CONFIG',
+          targetType: 'CONFIG',
+          targetId: 'Q01-Q08',
+          summary: 'Mise à jour des seuils qualité Q01–Q08.',
+        });
+        return sendJson(res, body);
+      }
+
+      // Audit trail (hash-chained verification)
+      if (pathname === '/api/audit' && req.method === 'GET') {
+        if (!hasAnyRole(user, EXPORT_ROLES)) return sendJson(res, { error: 'Accès audit réservé.' }, 403);
+        return sendJson(res, db.getAuditLogs(Number(url.searchParams.get('limit') || 200)));
+      }
+
+      // MDM remote wipe
+      if (pathname === '/api/mdm/status' && req.method === 'GET') {
+        const deviceId = url.searchParams.get('deviceId') || 'unknown';
+        return sendJson(res, db.getMdmStatus(deviceId));
+      }
+      if (pathname === '/api/mdm/wipe-device' && req.method === 'POST') {
+        if (!hasAnyRole(user, ['ADMIN_SIG'])) return sendJson(res, { error: 'Réservé ADMIN_SIG.' }, 403);
+        const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+        db.requestMdmWipe(body.deviceId, user.username, body.reason);
+        db.appendAudit({
+          actor: user.username,
+          role: user.role,
+          action: 'MDM_WIPE_REQUEST',
+          targetType: 'DEVICE',
+          targetId: body.deviceId,
+          summary: `Demande d'effacement à distance MDM (${body.reason || 'sécurité'}).`,
+        });
+        return sendJson(res, { ok: true });
+      }
+      if (pathname === '/api/mdm/ack-wipe' && req.method === 'POST') {
+        const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+        db.ackMdmWipe(body.deviceId);
+        return sendJson(res, { ok: true });
+      }
+
+      // Exports (STRICT RBAC — agents terrain bloqués §6.4 CDP!)
+      if (pathname === '/api/exports/gpkg' && req.method === 'GET') {
+        if (!hasAnyRole(user, EXPORT_ROLES)) return sendJson(res, { error: 'Export interdit au profil terrain (§6.4 CDP).' }, 403);
+        const crs = url.searchParams.get('crs') === 'EPSG:32628' ? 'EPSG:32628' : 'EPSG:4326';
+        const entities = db.listEntities({ delegation: url.searchParams.get('delegation') || 'ALL' });
+        const buf = buildGeoPackageBuffer(entities, crs);
+        db.appendAudit({ actor: user.username, role: user.role, action: 'EXPORT_GPKG', targetType: 'EXPORT', targetId: crs, summary: `Export GeoPackage (${entities.length} objets, ${crs}).` });
+        res.writeHead(200, {
+          'Content-Type': 'application/geopackage+sqlite3',
+          'Content-Disposition': `attachment; filename="RGCS_Senelec_${crs.replace(':', '')}.gpkg"`,
+          'Access-Control-Allow-Origin': '*',
+        });
+        return res.end(buf);
+      }
+
+      if (pathname === '/api/exports/gdb' && req.method === 'GET') {
+        if (!hasAnyRole(user, EXPORT_ROLES)) return sendJson(res, { error: 'Export interdit au profil terrain (§6.4 CDP).' }, 403);
+        const crs = url.searchParams.get('crs') === 'EPSG:32628' ? 'EPSG:32628' : 'EPSG:4326';
+        const entities = db.listEntities({ delegation: url.searchParams.get('delegation') || 'ALL' });
+        const result = await exportFileGeodatabaseViaGdal(entities, crs);
+        if (!result.available) return sendJson(res, result, 501);
+        res.writeHead(200, {
+          'Content-Type': 'application/zip',
+          'Content-Disposition': 'attachment; filename="RGCS_Senelec.gdb.zip"',
+          'Access-Control-Allow-Origin': '*',
+        });
+        return res.end(result.buffer);
+      }
+
+      if (pathname === '/api/exports/geojson' && req.method === 'GET') {
+        if (!hasAnyRole(user, EXPORT_ROLES)) return sendJson(res, { error: 'Export interdit au profil terrain (§6.4 CDP).' }, 403);
+        const crs = url.searchParams.get('crs') === 'EPSG:32628' ? 'EPSG:32628' : 'EPSG:4326';
+        const entities = db.listEntities({ delegation: url.searchParams.get('delegation') || 'ALL' });
+        return sendJson(res, entitiesToGeoJsonServer(entities, crs));
+      }
+
+      // OGC API - Features (conforme standard ouvert SIG)
+      if (pathname === '/api/ogc/collections' && req.method === 'GET') {
+        return sendJson(res, {
+          collections: ['POSTE_HTA_BT', 'TRANSFORMATEUR', 'TABLEAU_BT', 'DEPART_BT', 'TRONCON_BT', 'SUPPORT_NICHE', 'COFFRET', 'BRANCHEMENT', 'PDL', 'COMPTEUR', 'ECLAIRAGE_PUBLIC', 'SOURCE_ISOLEE'].map((id) => ({
+            id,
+            title: id,
+            crs: ['http://www.opengis.net/def/crs/OGC/1.3/CRS84', 'http://www.opengis.net/def/crs/EPSG/0/32628'],
+            links: [{ rel: 'items', type: 'application/geo+json', href: `/api/ogc/collections/${id}/items` }],
+          })),
+        });
+      }
+      const ogcMatch = pathname.match(/^\/api\/ogc\/collections\/([^/]+)\/items$/);
+      if (ogcMatch && req.method === 'GET') {
+        const type = decodeURIComponent(ogcMatch[1]);
+        const limit = Number(url.searchParams.get('limit') || 500);
+        const entities = db.listEntities({ type, limit });
+        return sendJson(res, { ...entitiesToGeoJsonServer(entities, 'EPSG:4326'), numberReturned: entities.length });
+      }
+
+      // Offline MBTiles pack generator
+      if (pathname === '/api/tiles/mbtiles' && req.method === 'POST') {
+        const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+        const bounds = Array.isArray(body.bounds) && body.bounds.length === 4 ? body.bounds : [-17.52, 14.64, -17.38, 14.79];
+        const buf = buildMbTilesBuffer({ name: body.name || 'RGCS_Pack', bounds, minZoom: body.minZoom || 12, maxZoom: body.maxZoom || 16 });
+        res.writeHead(200, {
+          'Content-Type': 'application/vnd.mapbox-vector-tile',
+          'Content-Disposition': `attachment; filename="${String(body.name || 'rgcs_pack').replace(/[^A-Za-z0-9_-]/g, '_')}.mbtiles"`,
+          'Access-Control-Allow-Origin': '*',
+        });
+        return res.end(buf);
+      }
+
+      // ArcGIS REST Server-Side Proxy (real HTTP calls to Esri or embedded mock)
+      if (pathname === '/api/arcgis/mock-url' && req.method === 'GET') {
+        const u = await ensureMockArcgis();
+        return sendJson(res, { url: u });
+      }
+      if (pathname.startsWith('/api/arcgis/proxy/') && req.method === 'POST') {
+        if (!hasAnyRole(user, EXPORT_ROLES)) return sendJson(res, { error: 'Connecteur ArcGIS réservé.' }, 403);
+        const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+        const targetUrl = body.useLocalMock ? await ensureMockArcgis() : body.featureServerUrl;
+        if (!targetUrl) return sendJson(res, { error: 'featureServerUrl requis.' }, 400);
+
+        const op = pathname.replace('/api/arcgis/proxy/', '');
+        if (op === 'test') return sendJson(res, await fetchArcGisServiceInfo(targetUrl, body.token));
+        if (op === 'schema') return sendJson(res, await fetchArcGisLayerSchema(targetUrl, body.layerId ?? 0, body.token));
+        if (op === 'pull') return sendJson(res, await queryArcGisLayerAll({ ...body, featureServerUrl: targetUrl }));
+        if (op === 'push') {
+          const r = await applyArcGisEdits({ ...body, featureServerUrl: targetUrl });
+          db.appendAudit({ actor: user.username, role: user.role, action: 'ARCGIS_APPLY_EDITS', targetType: 'LAYER', targetId: String(body.layerId ?? 0), summary: `applyEdits vers ${targetUrl} (${(body.adds || []).length} ajouts, ${(body.updates || []).length} màj).` });
+          return sendJson(res, r);
+        }
+        if (op === 'attachment') {
+          const buf = Buffer.from(body.dataBase64 || '', 'base64');
+          return sendJson(res, await addArcGisAttachment({ featureServerUrl: targetUrl, layerId: body.layerId ?? 0, objectId: body.objectId, fileName: body.fileName || 'photo.jpg', mimeType: body.mimeType || 'image/jpeg', buffer: buf, token: body.token }));
+        }
+        if (op === 'replica') return sendJson(res, await createArcGisReplica({ featureServerUrl: targetUrl, replicaName: body.replicaName, layers: body.layers, token: body.token }));
+      }
+
+      sendJson(res, { error: `Route non trouvée : ${req.method} ${pathname}` }, 404);
+    } catch (err) {
+      sendJson(res, { error: err?.message || 'Erreur interne serveur.' }, 500);
+    }
+  });
+
+  const closeAll = async () => {
+    await new Promise((r) => server.close(() => r()));
+    if (mockArcgis) await new Promise((r) => mockArcgis.server.close(() => r()));
+    db.close();
+  };
+
+  return { server, db, store, closeAll };
+}
+
+// Lancement direct en mode CLI
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const port = Number(process.env.PORT || 8787);
+  const host = process.env.HOST || '0.0.0.0';
+  const { server } = createApiServer();
+  server.listen(port, host, () => {
+    console.log(`[RGCS API] Listening on http://${host}:${port}`);
+  });
+}

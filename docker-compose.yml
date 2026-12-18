@@ -1,0 +1,63 @@
+services:
+  postgis:
+    image: postgis/postgis:16-3.4
+    environment:
+      POSTGRES_DB: rgcs
+      POSTGRES_USER: rgcs_admin
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_in_prod}
+    volumes:
+      - postgis_data:/var/lib/postgresql/data
+      - ./infra/postgis/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+    ports:
+      - "5432:5432"
+
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-rgcs_minio}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-change_me_in_prod}
+    volumes:
+      - minio_data:/data
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+
+  martin:
+    image: ghcr.io/maplibre/martin:v0.14
+    environment:
+      DATABASE_URL: postgres://rgcs_admin:${POSTGRES_PASSWORD:-change_me_in_prod}@postgis:5432/rgcs
+    depends_on:
+      - postgis
+    ports:
+      - "3000:3000"
+
+  gdal:
+    image: ghcr.io/osgeo/gdal:ubuntu-small-latest
+    volumes:
+      - ./infra/gdal:/scripts:ro
+      - ./server/data:/data
+    entrypoint: ["sleep", "infinity"]
+
+  api:
+    image: node:22-alpine
+    working_dir: /app
+    command: ["node", "server/index.mjs"]
+    environment:
+      PORT: "8787"
+      HOST: "0.0.0.0"
+      DATABASE_URL: postgres://rgcs_admin:${POSTGRES_PASSWORD:-change_me_in_prod}@postgis:5432/rgcs
+      S3_ENDPOINT: http://minio:9000
+      RGCS_JWT_SECRET: ${RGCS_JWT_SECRET:?Set RGCS_JWT_SECRET in .env}
+      RGCS_ALLOW_DEMO_USERS: "false"
+    volumes:
+      - .:/app
+    depends_on:
+      - postgis
+      - minio
+    ports:
+      - "8787:8787"
+
+volumes:
+  postgis_data:
+  minio_data:

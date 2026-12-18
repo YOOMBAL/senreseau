@@ -175,6 +175,16 @@
   font-weight: 800 !important;
 }
 
-.sunlight-mode .leaflet-container {
+.sunlight-mode .leaflet-container,
+.sunlight-mode .maplibregl-map {
   background: #ffffff;
+}
+
+.maplibregl-map {
+  font-family: Inter, 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif;
+  z-index: 1;
+}
+
+.rgcs-capture-cursor .maplibregl-canvas {
+  cursor: crosshair !important;
 }
