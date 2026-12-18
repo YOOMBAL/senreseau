@@ -1,3 +1,4 @@
+import { evaluateArcadeBoolean } from './arcade';
 import {
   CABLE_SECTIONS,
   COFFRET_TYPES,
@@ -33,6 +34,9 @@ export interface SmartFieldDef {
   defaultValue?: unknown;
   visibleWhen?: string; // Expression sécurisée style Arcade ex: "modePose == 'souterrain'"
   requiredWhen?: string;
+  calculateExpr?: string; // Expression Arcade de calcul dynamique
+  validateExpr?: string; // Expression Arcade booléenne de validation
+  validateMessage?: string;
   helpText?: string;
 }
 
@@ -42,47 +46,9 @@ export interface SmartFormSchema {
   fields: SmartFieldDef[];
 }
 
-// Évaluateur d'expression booléenne sécurisé style ArcGIS Arcade (sans eval/Function)
+// Évaluateur d'expression booléenne sécurisé style ArcGIS Arcade étendu (sans eval/Function)
 export function evaluateArcadeCondition(expr: string | undefined, attrs: Record<string, unknown>): boolean {
-  if (!expr || !expr.trim()) return true;
-  const trimmed = expr.trim();
-  if (trimmed.includes('||')) {
-    return trimmed.split('||').some((part) => evaluateArcadeCondition(part, attrs));
-  }
-  if (trimmed.includes('&&')) {
-    return trimmed.split('&&').every((part) => evaluateArcadeCondition(part, attrs));
-  }
-  const m = trimmed.match(/^(?:\$feature\.)?([A-Za-z_][A-Za-z0-9_]*)\s*(==|!=|>=|<=|>|<)\s*(.+)$/);
-  if (!m) {
-    // Variable booléenne simple
-    const key = trimmed.replace(/^\$feature\./, '').replace(/^!/, '');
-    const truthy = Boolean(attrs[key]);
-    return trimmed.startsWith('!') ? !truthy : truthy;
-  }
-  const [, key, op, rawRight] = m;
-  const left = attrs[key];
-  let right: unknown = rawRight.trim();
-  if ((right === 'true' || right === 'false')) right = right === 'true';
-  else if (right === 'null') right = null;
-  else if (/^['"].*['"]$/.test(String(right))) right = String(right).slice(1, -1);
-  else if (!Number.isNaN(Number(right))) right = Number(right);
-
-  switch (op) {
-    case '==':
-      return left === right || String(left ?? '') === String(right ?? '');
-    case '!=':
-      return left !== right && String(left ?? '') !== String(right ?? '');
-    case '>':
-      return Number(left) > Number(right);
-    case '>=':
-      return Number(left) >= Number(right);
-    case '<':
-      return Number(left) < Number(right);
-    case '<=':
-      return Number(left) <= Number(right);
-    default:
-      return true;
-  }
+  return evaluateArcadeBoolean(expr, attrs);
 }
 
 const opts = (arr: (string | number)[]) => arr.map((v) => ({ value: v, label: String(v) }));

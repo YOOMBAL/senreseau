@@ -121,6 +121,46 @@ CREATE TABLE IF NOT EXISTS rgcs_mdm_wipes (
   acknowledged BOOLEAN NOT NULL DEFAULT FALSE
 );
 
+ALTER TABLE rgcs_entities ADD COLUMN IF NOT EXISTS geometry_type TEXT;
+ALTER TABLE rgcs_entities ADD COLUMN IF NOT EXISTS altitude_m DOUBLE PRECISION;
+ALTER TABLE rgcs_entities ADD COLUMN IF NOT EXISTS coords_z_json JSONB;
+ALTER TABLE rgcs_entities ADD COLUMN IF NOT EXISTS photo_ids_json JSONB;
+ALTER TABLE rgcs_entities ADD COLUMN IF NOT EXISTS terminal_links_json JSONB;
+
+CREATE TABLE IF NOT EXISTS rgcs_workforce_assignments (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  poste_id TEXT,
+  delegation TEXT NOT NULL,
+  sd TEXT,
+  assigned_to TEXT NOT NULL DEFAULT '',
+  equipe_code TEXT,
+  priority TEXT NOT NULL DEFAULT 'NORMALE',
+  status TEXT NOT NULL DEFAULT 'A_ASSIGNER',
+  due_date DATE,
+  notes TEXT,
+  geom geometry(Point, 4326),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  created_by TEXT NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_by TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS rgcs_crm_h2mc (
+  id TEXT PRIMARY KEY,
+  numero_compteur TEXT UNIQUE NOT NULL,
+  police_abonnement TEXT,
+  code_pdl_crm TEXT,
+  delegation TEXT,
+  agence TEXT,
+  quartier TEXT,
+  type_compteur_crm TEXT,
+  puissance_souscrite TEXT,
+  statut_crm TEXT,
+  imported_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  imported_by TEXT NOT NULL
+);
+
 -- Vue dédiée au serveur de tuiles vectorielles Martin (MVT)
 CREATE OR REPLACE VIEW v_rgcs_tiles AS
 SELECT object_id, id, type, label, delegation, sd, attachment_status, geom

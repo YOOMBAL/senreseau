@@ -130,6 +130,18 @@ export class RgcsDatabase {
         acknowledged INTEGER NOT NULL DEFAULT 0
       );
     `);
+    this._ensureColumn('entities', 'geometry_type', 'TEXT');
+    this._ensureColumn('entities', 'altitude_m', 'REAL');
+    this._ensureColumn('entities', 'coords_z_json', 'TEXT');
+    this._ensureColumn('entities', 'photo_ids_json', 'TEXT');
+    this._ensureColumn('entities', 'terminal_links_json', 'TEXT');
+  }
+
+  _ensureColumn(table, column, typeSql) {
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
+    if (!cols.includes(column)) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${typeSql};`);
+    }
   }
 
   _seedDemoUsers() {
@@ -268,12 +280,17 @@ export class RgcsDatabase {
       sd: r.sd ?? undefined,
       parentId: r.parent_id,
       attachmentStatus: r.attachment_status,
+      geometryType: r.geometry_type ?? undefined,
       lat: r.lat,
       lon: r.lon,
+      altitudeM: r.altitude_m ?? undefined,
       coords: r.coords_json ? JSON.parse(r.coords_json) : undefined,
+      coordsZ: r.coords_z_json ? JSON.parse(r.coords_z_json) : undefined,
       precisionGps: r.precision_gps,
       gnssMeta: r.gnss_meta_json ? JSON.parse(r.gnss_meta_json) : undefined,
       photoId: r.photo_id,
+      photoIds: r.photo_ids_json ? JSON.parse(r.photo_ids_json) : undefined,
+      terminalLinks: r.terminal_links_json ? JSON.parse(r.terminal_links_json) : undefined,
       createdAt: r.created_at,
       createdBy: r.created_by,
       updatedAt: r.updated_at,
@@ -329,17 +346,24 @@ export class RgcsDatabase {
       .prepare(`
         INSERT OR REPLACE INTO entities (
           id, global_id, object_id, code, type, label, delegation, sd, parent_id, attachment_status,
-          lat, lon, coords_json, precision_gps, gnss_meta_json, photo_id, created_at, created_by,
+          geometry_type, lat, lon, altitude_m, coords_json, coords_z_json, precision_gps, gnss_meta_json,
+          photo_id, photo_ids_json, terminal_links_json, created_at, created_by,
           updated_at, updated_by, device_id, review_status, reviewed_at, reviewed_by, review_comment,
           photo_rejected, photo_reject_reason, version, attrs_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         e.id, e.globalId || e.id, e.objectId ?? null, e.code || e.id, e.type, e.label || e.id,
         e.delegation || 'Dakar', e.sd || e.attrs?.sd || null, e.parentId ?? null,
-        e.attachmentStatus || 'CONFIRME', Number(e.lat), Number(e.lon),
-        e.coords ? JSON.stringify(e.coords) : null, Number(e.precisionGps ?? 2.0),
-        e.gnssMeta ? JSON.stringify(e.gnssMeta) : null, e.photoId ?? null,
+        e.attachmentStatus || 'CONFIRME', e.geometryType ?? null, Number(e.lat), Number(e.lon),
+        typeof e.altitudeM === 'number' && Number.isFinite(e.altitudeM) ? e.altitudeM : null,
+        e.coords ? JSON.stringify(e.coords) : null,
+        Array.isArray(e.coordsZ) ? JSON.stringify(e.coordsZ) : null,
+        Number(e.precisionGps ?? 2.0),
+        e.gnssMeta ? JSON.stringify(e.gnssMeta) : null,
+        e.photoId ?? null,
+        Array.isArray(e.photoIds) && e.photoIds.length ? JSON.stringify(e.photoIds) : null,
+        Array.isArray(e.terminalLinks) && e.terminalLinks.length ? JSON.stringify(e.terminalLinks) : null,
         createdAt, createdBy, now, actor || e.updatedBy || createdBy, e.deviceId ?? null,
         e.reviewStatus || 'NON_REVU', e.reviewedAt ?? null, e.reviewedBy ?? null, e.reviewComment ?? null,
         e.photoRejected ? 1 : 0, e.photoRejectReason ?? null, nextVersion, JSON.stringify(e.attrs || {})
@@ -383,12 +407,22 @@ export class RgcsDatabase {
   }
 
   getPhotoAccessInfo(id) {
-    const meta = this.db.prepare('SELECT captured_by FROM photos_meta WHERE id = ?').get(String(id));
-    const delegations = this.db.prepare('SELECT DISTINCT delegation FROM entities WHERE photo_id = ?').all(String(id)).map((r) => r.delegation);
+    const sid = String(id);
+    const meta = this.db.prepare('SELECT captured_by FROM photos_meta WHERE id = ?').get(sid);
+    const delegations = new Set(
+      this.db.prepare('SELECT DISTINCT delegation FROM entities WHERE photo_id = ?').all(sid).map((r) => r.delegation)
+    );
+    const multiRows = this.db.prepare('SELECT delegation, photo_ids_json FROM entities WHERE photo_ids_json IS NOT NULL').all();
+    for (const r of multiRows) {
+      try {
+        const arr = JSON.parse(r.photo_ids_json || '[]');
+        if (Array.isArray(arr) && arr.includes(sid)) delegations.add(r.delegation);
+      } catch { /* ignore */ }
+    }
     return {
       exists: Boolean(meta),
       capturedBy: meta?.captured_by || null,
-      delegations,
+      delegations: Array.from(delegations),
     };
   }
 

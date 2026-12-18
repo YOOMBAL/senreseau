@@ -365,7 +365,11 @@ export function createApiServer(opts = {}) {
           ? allHse
           : allHse.filter((h) => isWithinDelegation(user, h?.delegation));
         const allPhotos = db.listPhotosMeta();
-        const usedPhotoIds = new Set(entities.map((e) => e.photoId).filter(Boolean));
+        const usedPhotoIds = new Set();
+        for (const e of entities) {
+          if (e.photoId) usedPhotoIds.add(e.photoId);
+          if (Array.isArray(e.photoIds)) for (const pid of e.photoIds) if (pid) usedPhotoIds.add(pid);
+        }
         const scopedPhotos = user.delegation === 'ALL'
           ? allPhotos
           : Object.fromEntries(Object.entries(allPhotos).filter(([id, m]) => usedPhotoIds.has(id) || m?.capturedBy === user.username));
@@ -373,6 +377,8 @@ export function createApiServer(opts = {}) {
         const allAnomalies = db.getKv('anomalies', []);
         const allReserves = db.getKv('reserves', []);
         const allRisks = db.getKv('risks', []);
+        const allAssignments = db.getKv('assignments', []);
+        const allCrm = hasAnyRole(user, EXPORT_ROLES) ? db.getKv('crmRecords', []) : [];
         const scopedAnomalies = user.delegation === 'ALL'
           ? allAnomalies
           : allAnomalies.filter((a) => (a?.delegation ? isWithinDelegation(user, a.delegation) : !a?.entityId || entityIds.has(a.entityId)));
@@ -382,12 +388,20 @@ export function createApiServer(opts = {}) {
         const scopedRisks = user.delegation === 'ALL'
           ? allRisks
           : allRisks.filter((r) => !r?.delegation || r.delegation === 'National' || isWithinDelegation(user, r.delegation));
+        const scopedAssignments = user.delegation === 'ALL'
+          ? allAssignments
+          : allAssignments.filter((a) => isWithinDelegation(user, a?.delegation) || a?.assignedTo === user.username);
+        const scopedCrm = user.delegation === 'ALL'
+          ? allCrm
+          : allCrm.filter((c) => isWithinDelegation(user, c?.delegation));
         return sendJson(res, {
           entities,
           photos: scopedPhotos,
           anomalies: scopedAnomalies,
           reserves: scopedReserves,
           risks: scopedRisks,
+          assignments: scopedAssignments,
+          crmRecords: scopedCrm,
           hseLogs: scopedHse,
           n1Validations: scopedN1,
           receptions: scopedRec,
@@ -484,6 +498,28 @@ export function createApiServer(opts = {}) {
           const m = mergeRecordsById(db.getKv('risks', []), body.risks);
           db.setKv('risks', m.merged);
           rejected.push(...m.rejected);
+        }
+        if (Array.isArray(body.assignments)) {
+          const curList = db.getKv('assignments', []);
+          const curMap = new Map(curList.map((a) => [a.id, a]));
+          const allowedIncoming = [];
+          for (const a of body.assignments) {
+            if (!a || !a.id) continue;
+            const existing = curMap.get(a.id);
+            if (!isWithinDelegation(user, a.delegation || existing?.delegation)) continue;
+            if (hasAnyRole(user, [...N1_ROLES, ...N3_ROLES])) {
+              allowedIncoming.push(a);
+            } else if (existing && (existing.assignedTo === user.username || (user.equipeCode && existing.equipeCode === user.equipeCode))) {
+              // Un agent ne peut mettre à jour que le statut et les notes de sa propre tournée
+              const validStatus = ['EN_COURS', 'TERMINE', 'BLOQUE', 'ASSIGNE'].includes(a.status) ? a.status : existing.status;
+              allowedIncoming.push({ ...existing, status: validStatus, notes: a.notes ?? existing.notes, updatedAt: a.updatedAt || new Date().toISOString(), updatedBy: user.username });
+            }
+          }
+          if (allowedIncoming.length) {
+            const m = mergeRecordsById(curList, allowedIncoming);
+            db.setKv('assignments', m.merged);
+            rejected.push(...m.rejected);
+          }
         }
         if (body.hse && typeof body.hse === 'object' && body.hse.validated) {
           const phoneField = findPhoneInObject(body.hse);
@@ -790,6 +826,96 @@ export function createApiServer(opts = {}) {
           ...buildCorsHeaders(req),
         });
         return res.end(buf);
+      }
+
+      // Workforce (assignation & suivi de tournées terrain)
+      if (pathname === '/api/workforce/assignments' && req.method === 'GET') {
+        const list = db.getKv('assignments', []);
+        const scoped = user.delegation === 'ALL' ? list : list.filter((a) => isWithinDelegation(user, a?.delegation) || a?.assignedTo === user.username);
+        return sendJson(res, { assignments: scoped }, 200, req);
+      }
+      if (pathname === '/api/workforce/assignments' && req.method === 'POST') {
+        if (!hasAnyRole(user, [...N1_ROLES, ...N3_ROLES])) return sendJson(res, { error: 'Création/assignation de tournée réservée aux superviseurs.' }, 403, req);
+        const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+        if (!body.id || !body.title) return sendJson(res, { error: 'id et title requis.' }, 400, req);
+        const phoneField = findPhoneInObject(body);
+        if (phoneField) return sendJson(res, { error: `Numéro de téléphone interdit (${phoneField}).` }, 400, req);
+        if (!isWithinDelegation(user, body.delegation)) return sendJson(res, { error: `Hors délégation (${user.delegation}).` }, 403, req);
+        const nowIso = new Date().toISOString();
+        const rec = { ...body, updatedAt: nowIso, updatedBy: user.username, createdAt: body.createdAt || nowIso, createdBy: body.createdBy || user.username };
+        const m = mergeRecordsById(db.getKv('assignments', []), [rec]);
+        db.setKv('assignments', m.merged);
+        db.appendAudit({ actor: user.username, role: user.role, action: 'WORKFORCE_SAVE', targetType: 'ASSIGNMENT', targetId: rec.id, summary: `Tournée ${rec.title} (${rec.status}) → ${rec.assignedTo || 'non assignée'}.` });
+        return sendJson(res, { assignment: rec }, 200, req);
+      }
+      const wfMatch = pathname.match(/^\/api\/workforce\/assignments\/([^/]+)$/);
+      if (wfMatch && req.method === 'PUT') {
+        const id = decodeURIComponent(wfMatch[1]);
+        const list = db.getKv('assignments', []);
+        const existing = list.find((a) => a.id === id);
+        if (!existing) return sendJson(res, { error: 'Tournée introuvable.' }, 404, req);
+        if (!isWithinDelegation(user, existing.delegation) && existing.assignedTo !== user.username) {
+          return sendJson(res, { error: 'Accès hors périmètre.' }, 403, req);
+        }
+        const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+        const phoneField = findPhoneInObject(body);
+        if (phoneField) return sendJson(res, { error: `Numéro de téléphone interdit (${phoneField}).` }, 400, req);
+        const isSup = hasAnyRole(user, [...N1_ROLES, ...N3_ROLES]);
+        if (!isSup && existing.assignedTo !== user.username && !(user.equipeCode && existing.equipeCode === user.equipeCode)) {
+          return sendJson(res, { error: 'Seul le responsable assigné ou un superviseur peut modifier cette tournée.' }, 403, req);
+        }
+        const nowIso = new Date().toISOString();
+        const updated = isSup
+          ? { ...existing, ...body, id, updatedAt: nowIso, updatedBy: user.username }
+          : { ...existing, status: ['EN_COURS', 'TERMINE', 'BLOQUE', 'ASSIGNE'].includes(body.status) ? body.status : existing.status, notes: body.notes ?? existing.notes, updatedAt: nowIso, updatedBy: user.username };
+        db.setKv('assignments', list.map((a) => (a.id === id ? updated : a)));
+        db.appendAudit({ actor: user.username, role: user.role, action: 'WORKFORCE_UPDATE', targetType: 'ASSIGNMENT', targetId: id, summary: `Tournée ${id} → ${updated.status}.` });
+        return sendJson(res, { assignment: updated }, 200, req);
+      }
+
+      // CRM H2MC (réconciliation abonnés — réservé EXPORT_ROLES, zéro téléphone ni donnée commerciale)
+      if (pathname === '/api/crm/records' && req.method === 'GET') {
+        if (!hasAnyRole(user, EXPORT_ROLES)) return sendJson(res, { error: 'Accès CRM H2MC réservé.' }, 403, req);
+        const all = db.getKv('crmRecords', []);
+        const scoped = user.delegation === 'ALL' ? all : all.filter((c) => isWithinDelegation(user, c?.delegation));
+        return sendJson(res, { records: scoped }, 200, req);
+      }
+      if (pathname === '/api/crm/import' && req.method === 'POST') {
+        if (!hasAnyRole(user, EXPORT_ROLES)) return sendJson(res, { error: 'Import CRM H2MC réservé.' }, 403, req);
+        const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+        const incoming = Array.isArray(body.records) ? body.records : [];
+        const clean = [];
+        let rejectedCount = 0;
+        const nowIso = new Date().toISOString();
+        for (const r of incoming) {
+          const serial = String(r?.numeroCompteur || '').trim().toUpperCase();
+          if (!serial) { rejectedCount += 1; continue; }
+          if (r.delegation && !isWithinDelegation(user, r.delegation)) { rejectedCount += 1; continue; }
+          // Whitelist stricte des champs techniques (zéro téléphone, zéro champ commercial)
+          const item = {
+            id: `CRM-${serial}`,
+            numeroCompteur: serial,
+            policeAbonnement: r.policeAbonnement ? String(r.policeAbonnement).trim() : undefined,
+            codePdlCrm: r.codePdlCrm ? String(r.codePdlCrm).trim() : undefined,
+            delegation: user.delegation === 'ALL' ? r.delegation : user.delegation,
+            agence: r.agence ? String(r.agence).trim() : undefined,
+            quartier: r.quartier ? String(r.quartier).trim() : undefined,
+            typeCompteurCrm: r.typeCompteurCrm ? String(r.typeCompteurCrm).trim() : undefined,
+            puissanceSouscrite: r.puissanceSouscrite ? String(r.puissanceSouscrite).trim() : undefined,
+            statutCrm: r.statutCrm ? String(r.statutCrm).trim() : 'Actif',
+            importedAt: nowIso,
+            importedBy: user.username,
+          };
+          const phoneCheck = findPhoneInObject({ agence: item.agence, quartier: item.quartier, type: item.typeCompteurCrm });
+          if (phoneCheck) { rejectedCount += 1; continue; }
+          clean.push(item);
+        }
+        const crmMap = new Map(db.getKv('crmRecords', []).map((x) => [x.id, x]));
+        for (const item of clean) crmMap.set(item.id, item);
+        const mergedCrm = Array.from(crmMap.values());
+        db.setKv('crmRecords', mergedCrm);
+        db.appendAudit({ actor: user.username, role: user.role, action: 'CRM_IMPORT', targetType: 'CRM_H2MC', targetId: `${clean.length}`, summary: `Import CRM H2MC : ${clean.length} fiche(s) acceptée(s), ${rejectedCount} écartée(s).` });
+        return sendJson(res, { imported: clean.length, total: mergedCrm.length, rejectedCount }, 200, req);
       }
 
       // ArcGIS OAuth2 PKCE token exchange / refresh (avec protection SSRF)

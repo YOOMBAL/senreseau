@@ -17,7 +17,8 @@ import {
   DELEGATIONS,
   OFFICIAL_TOTALS,
 } from '../domain/constants';
-import { downloadTextFile } from '../domain/exports';
+import { downloadBlob, downloadTextFile } from '../domain/exports';
+import { exportAnnexeCReportNative, exportWorkspaceWorkbookXlsx } from '../domain/officeExports';
 import { generateAnnexeCReport, REPORT_CATALOG } from '../domain/reports';
 import type { DelegationCode, RiskItem, WorkspaceState } from '../domain/types';
 
@@ -104,11 +105,32 @@ export function CopilDashboard({
     return { A01: a01, A02: a02, A03: a03, A04: a04, A05: a05, A06: a06, A07: a07 } as Record<string, string>;
   }, [scopedEntities, sdFilter, workspace.receptions, workspace.reserves, workspace.anomalies]);
 
-  const handleExportReport = (kind: (typeof REPORT_CATALOG)[number]['id'], format: 'md' | 'html') => {
+  const handleExportReport = async (kind: (typeof REPORT_CATALOG)[number]['id'], format: 'md' | 'html' | 'pdf' | 'docx' | 'xlsx') => {
     const rep = generateAnnexeCReport(kind, workspace, actor);
-    if (format === 'md') downloadTextFile(rep.filename, rep.markdown, 'text/markdown;charset=utf-8');
-    else downloadTextFile(rep.filename.replace('.md', '.html'), rep.html, 'text/html;charset=utf-8');
-    onToast(`Livrable ${rep.filename} téléchargé (zéro donnée financière).`, 'success');
+    if (format === 'md') {
+      downloadTextFile(rep.filename, rep.markdown, 'text/markdown;charset=utf-8');
+    } else if (format === 'html') {
+      downloadTextFile(rep.filename.replace('.md', '.html'), rep.html, 'text/html;charset=utf-8');
+    } else {
+      try {
+        const out = await exportAnnexeCReportNative(kind, workspace, actor, format);
+        downloadBlob(out.filename, new Blob([out.bytes.buffer.slice(out.bytes.byteOffset, out.bytes.byteOffset + out.bytes.byteLength) as ArrayBuffer], { type: out.mime }));
+      } catch (err) {
+        onToast(`Erreur export ${format.toUpperCase()} : ${(err as Error).message}`, 'error');
+        return;
+      }
+    }
+    onToast(`Livrable ${rep.filename.replace('.md', `.${format}`)} téléchargé (zéro donnée financière).`, 'success');
+  };
+
+  const handleExportWorkbook = async () => {
+    try {
+      const out = await exportWorkspaceWorkbookXlsx(workspace);
+      downloadBlob(out.filename, new Blob([out.bytes.buffer.slice(out.bytes.byteOffset, out.bytes.byteOffset + out.bytes.byteLength) as ArrayBuffer], { type: out.mime }));
+      onToast(`Classeur Excel complet ${out.filename} téléchargé.`, 'success');
+    } catch (err) {
+      onToast(`Erreur classeur XLSX : ${(err as Error).message}`, 'error');
+    }
   };
 
   return (
@@ -348,8 +370,17 @@ export function CopilDashboard({
 
       {/* Exports de reporting formel (Annexe C.2) */}
       <div className="rounded-xl border border-slate-200 bg-white p-3 space-y-2 sl-card">
-        <div className="font-extrabold text-slate-800 flex items-center gap-1.5">
-          <FileText className="w-4 h-4 text-blue-600" /> Livrables de reporting formel (Annexe C.2, p. 33)
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="font-extrabold text-slate-800 flex items-center gap-1.5">
+            <FileText className="w-4 h-4 text-blue-600" /> Livrables de reporting formel (Annexe C.2, p. 33)
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleExportWorkbook()}
+            className="px-2.5 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-[10px]"
+          >
+            Classeur complet .xlsx
+          </button>
         </div>
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
           {REPORT_CATALOG.map((r) => (
@@ -358,13 +389,12 @@ export function CopilDashboard({
                 <div className="font-bold text-slate-900">{r.label}</div>
                 <div className="text-[10px] text-slate-500">{r.annexe} · {r.cadence}</div>
               </div>
-              <div className="flex gap-1.5">
-                <button type="button" onClick={() => handleExportReport(r.id, 'md')} className="flex-1 py-1 rounded bg-blue-600 text-white font-bold text-[10px]">
-                  Export .md
-                </button>
-                <button type="button" onClick={() => handleExportReport(r.id, 'html')} className="flex-1 py-1 rounded bg-slate-800 text-white font-bold text-[10px]">
-                  Imprimable .html
-                </button>
+              <div className="grid grid-cols-5 gap-1">
+                <button type="button" onClick={() => void handleExportReport(r.id, 'pdf')} className="py-1 rounded bg-red-600 hover:bg-red-700 text-white font-bold text-[10px]">.pdf</button>
+                <button type="button" onClick={() => void handleExportReport(r.id, 'docx')} className="py-1 rounded bg-blue-700 hover:bg-blue-800 text-white font-bold text-[10px]">.docx</button>
+                <button type="button" onClick={() => void handleExportReport(r.id, 'xlsx')} className="py-1 rounded bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-[10px]">.xlsx</button>
+                <button type="button" onClick={() => void handleExportReport(r.id, 'md')} className="py-1 rounded bg-slate-600 hover:bg-slate-700 text-white font-bold text-[10px]">.md</button>
+                <button type="button" onClick={() => void handleExportReport(r.id, 'html')} className="py-1 rounded bg-slate-800 hover:bg-slate-900 text-white font-bold text-[10px]">.html</button>
               </div>
             </div>
           ))}

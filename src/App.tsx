@@ -7,13 +7,16 @@ import {
   ChevronLeft,
   ChevronRight,
   ClipboardCheck,
+  ClipboardList,
   Crosshair,
   Database,
   DownloadCloud,
   Flag,
   GitBranch,
+  GitCompare,
   HardHat,
   Lock,
+  Pentagon,
   Plus,
   Radio,
   RefreshCw,
@@ -35,12 +38,15 @@ import { ArcGisConnector } from './components/ArcGisConnector';
 import { AuthModal } from './components/AuthModal';
 import { BarcodeScannerModal } from './components/BarcodeScannerModal';
 import { CopilDashboard } from './components/CopilDashboard';
+import { CrmReconciliationPanel } from './components/CrmReconciliationPanel';
 import { FieldMap } from './components/FieldMap';
 import { N2N3ReceptionPanel } from './components/N2N3ReceptionPanel';
 import { OfflineTilesModal } from './components/OfflineTilesModal';
 import { PhaseBalanceCard } from './components/PhaseBalanceCard';
 import { PhotoField } from './components/PhotoField';
 import { SmartFormRenderer } from './components/SmartFormRenderer';
+import { UtilityNetworkPanel } from './components/UtilityNetworkPanel';
+import { WorkforcePanel } from './components/WorkforcePanel';
 import { SerialBloomFilter } from './domain/bloomFilter';
 import {
   ANOMALY_CIRCUITS,
@@ -73,10 +79,18 @@ import {
 import { evaluateQualityReport } from './domain/qualityRules';
 import { createEmptyWorkspace, createSeedWorkspace } from './domain/seed';
 import { DEFAULT_SMART_FORMS, mergeArcGisLayerDomains, type SmartFormSchema } from './domain/smartForms';
+import {
+  computeCentroid,
+  computePolygonAreaM2,
+  getEntityGeometryType,
+  getEntityPhotoIds,
+  type TraceResult,
+} from './domain/utilityNetwork';
 import type {
   AnomalyCircuitId,
   AnomalyRecord,
   AttachmentStatus,
+  CrmSubscriberRecord,
   DailyReviewStatus,
   DelegationCode,
   FieldPhoto,
@@ -87,6 +101,7 @@ import type {
   SyncConflict,
   SyncQueueItem,
   UserSession,
+  WorkforceAssignment,
   WorkspaceState,
 } from './domain/types';
 import {
@@ -149,8 +164,11 @@ interface CaptureDraft {
   attachmentStatus: AttachmentStatus;
   lat: number;
   lon: number;
+  altitudeM: number | null;
+  geometryType?: 'Point' | 'LineString' | 'Polygon';
   coords?: [number, number][];
   photo: FieldPhoto | null;
+  photos: FieldPhoto[];
   attrs: Record<string, unknown>;
 }
 
@@ -214,7 +232,7 @@ export default function App() {
 
   // UI state
   const [activeRole, setActiveRole] = useState<RoleId>('depart');
-  const [adminTab, setAdminTab] = useState<'copil' | 'arcgis'>('copil');
+  const [adminTab, setAdminTab] = useState<'copil' | 'arcgis' | 'workforce' | 'crm'>('copil');
   const [isOnline, setIsOnline] = useState(true);
   const [isSyncing, setIsSyncing] = useState(false);
   const [gnssFallbackM, setGnssFallbackM] = useState(2.1);
@@ -233,9 +251,11 @@ export default function App() {
   const [selectedDepartId, setSelectedDepartId] = useState<string>('DEP-DKR-001-D2');
 
   // Capture & rafale
-  const [captureMode, setCaptureMode] = useState<{ type: ObjectTypeKey } | null>(null);
+  const [captureMode, setCaptureMode] = useState<{ type: ObjectTypeKey; geomOverride?: 'Polygon' } | null>(null);
   const [draftCoords, setDraftCoords] = useState<[number, number][]>([]);
   const [captureForm, setCaptureForm] = useState<CaptureDraft | null>(null);
+  const [activeTrace, setActiveTrace] = useState<TraceResult | null>(null);
+  const [showWorkforceModal, setShowWorkforceModal] = useState(false);
   const [burstMode, setBurstMode] = useState(false);
   const [burstCount, setBurstCount] = useState(0);
   const [scannerField, setScannerField] = useState<string | null>(null);
@@ -450,6 +470,10 @@ export default function App() {
           reserves: mergeByIdClient(prev.reserves, Array.isArray(remote.reserves) ? remote.reserves : []),
           risks: mergeByIdClient(prev.risks, Array.isArray(remote.risks) ? remote.risks : []),
           hseLogs: mergeByIdClient(prev.hseLogs || [], remoteHseLogs),
+          assignments: mergeByIdClient(prev.assignments || [], Array.isArray((remote as { assignments?: WorkforceAssignment[] }).assignments) ? (remote as { assignments?: WorkforceAssignment[] }).assignments! : []),
+          crmRecords: Array.isArray((remote as { crmRecords?: CrmSubscriberRecord[] }).crmRecords) && (remote as { crmRecords?: CrmSubscriberRecord[] }).crmRecords!.length
+            ? mergeByIdClient(prev.crmRecords || [], (remote as { crmRecords?: CrmSubscriberRecord[] }).crmRecords!)
+            : prev.crmRecords,
           n1Validations: { ...prev.n1Validations, ...(remote.n1Validations || {}) },
           receptions: { ...prev.receptions, ...(remote.receptions || {}) },
           qualityConfig: remote.qualityConfig || prev.qualityConfig,
@@ -524,6 +548,7 @@ export default function App() {
         reserves: ws.reserves,
         risks: ws.risks,
         hse: ws.hse.validated ? ws.hse : undefined,
+        assignments: ws.assignments || [],
         receptions: ws.receptions,
         n1Validations: ws.n1Validations,
         qualityConfig: ws.qualityConfig,
@@ -593,7 +618,14 @@ export default function App() {
     return true;
   };
 
-  const openCaptureModal = (type: ObjectTypeKey, lat: number, lon: number, coords?: [number, number][], snappedToId?: string) => {
+  const openCaptureModal = (
+    type: ObjectTypeKey,
+    lat: number,
+    lon: number,
+    coords?: [number, number][],
+    snappedToId?: string,
+    geometryType?: 'Point' | 'LineString' | 'Polygon'
+  ) => {
     const def = OBJECT_TYPE_MAP[type];
     const delegation: DelegationCode = activeRole === 'depart' ? departDelFilter : (posteDelFilter !== 'Toutes' ? posteDelFilter as DelegationCode : 'Dakar');
     let defaultParent = '';
@@ -625,8 +657,11 @@ export default function App() {
       attachmentStatus: 'CONFIRME',
       lat,
       lon,
+      altitudeM: typeof liveGpsRef.current?.altitudeM === 'number' ? liveGpsRef.current.altitudeM : null,
+      geometryType: geometryType || def.geom,
       coords,
       photo: null,
+      photos: [],
       attrs: defaults,
     });
     setCaptureMode(null);
@@ -636,17 +671,19 @@ export default function App() {
   const handleMapClick = (lat: number, lon: number, snappedToId?: string) => {
     if (!captureMode) return;
     const def = OBJECT_TYPE_MAP[captureMode.type];
-    if (def.geom === 'LineString') {
+    if (def.geom === 'LineString' || captureMode.geomOverride === 'Polygon') {
       setDraftCoords((prev) => [...prev, [lat, lon]]);
     } else {
-      openCaptureModal(captureMode.type, lat, lon, undefined, snappedToId);
+      openCaptureModal(captureMode.type, lat, lon, undefined, snappedToId, def.geom);
     }
   };
 
   const handleFinishDraft = () => {
-    if (!captureMode || draftCoords.length < 2) return;
-    const mid = draftCoords[Math.floor(draftCoords.length / 2)];
-    openCaptureModal(captureMode.type, mid[0], mid[1], draftCoords);
+    if (!captureMode) return;
+    const isPoly = captureMode.geomOverride === 'Polygon';
+    if (draftCoords.length < (isPoly ? 3 : 2)) return;
+    const [cLat, cLon] = isPoly ? computeCentroid(draftCoords) : draftCoords[Math.floor(draftCoords.length / 2)];
+    openCaptureModal(captureMode.type, cLat, cLon, draftCoords, undefined, isPoly ? 'Polygon' : 'LineString');
   };
 
   const handleSaveCapture = () => {
@@ -717,11 +754,13 @@ export default function App() {
       }
     }
 
-    let photoId: string | null = null;
-    if (captureForm.photo) {
-      photoId = captureForm.photo.id;
-      newPhotos[photoId] = captureForm.photo;
+    const draftPhotos = captureForm.photos?.length ? captureForm.photos : captureForm.photo ? [captureForm.photo] : [];
+    const photoIds: string[] = [];
+    for (const ph of draftPhotos) {
+      newPhotos[ph.id] = ph;
+      photoIds.push(ph.id);
     }
+    const photoId: string | null = photoIds[0] || null;
 
     const parentEnt = actualParentId ? indexes.entityMap.get(actualParentId) : undefined;
     const finalLabel =
@@ -739,12 +778,15 @@ export default function App() {
       sd: (captureForm.attrs.sd as string) || parentEnt?.sd,
       parentId: actualParentId,
       attachmentStatus: captureForm.attachmentStatus,
+      geometryType: captureForm.geometryType,
       lat: captureForm.lat,
       lon: captureForm.lon,
+      altitudeM: captureForm.altitudeM,
       coords: captureForm.coords,
       precisionGps: gnssMeta.precisionM,
       gnssMeta,
       photoId,
+      photoIds: photoIds.length ? photoIds : undefined,
       createdAt: now,
       createdBy: activeSession.username,
       updatedAt: now,
@@ -766,6 +808,7 @@ export default function App() {
       dirtyIds: Array.from(new Set([...(prev.dirtyIds || []), ...newEntities.map((x) => x.id)])),
     }));
     enqueueSync('CREATE', created.id, `Création ${created.type} ${created.code}`);
+    for (const pid of photoIds) enqueueSync('PHOTO', pid, `Photo ${created.code}`);
     appendAuditLocal('CREATE', created.type, created.id, `Création ${created.label} (${created.attachmentStatus}).`);
 
     if (captureForm.type === 'COMPTEUR' && burstMode) {
@@ -776,7 +819,7 @@ export default function App() {
       const nextPhase = phases[(phases.indexOf(String(captureForm.attrs.phase)) + 1) % 3];
       setCaptureForm((prev) =>
         prev
-          ? { ...prev, id: generateEntityId('COMPTEUR', prev.delegation, nextIds), lat: prev.lat + (Math.random() - 0.5) * 0.00004, lon: prev.lon + (Math.random() - 0.5) * 0.00004, photo: null, attrs: { ...prev.attrs, numeroSerie: '', phase: nextPhase, observation: '' } }
+          ? { ...prev, id: generateEntityId('COMPTEUR', prev.delegation, nextIds), lat: prev.lat + (Math.random() - 0.5) * 0.00004, lon: prev.lon + (Math.random() - 0.5) * 0.00004, photo: null, photos: [], attrs: { ...prev.attrs, numeroSerie: '', phase: nextPhase, observation: '' } }
           : null
       );
       showToast(`Rafale #${next} enregistré ! Suivant sur phase ${nextPhase}.`, 'success');
@@ -785,6 +828,75 @@ export default function App() {
       setSelectedEntityId(created.id);
       showToast(`${OBJECT_TYPE_MAP[created.type].label} ${created.code} enregistré.`, 'success');
     }
+  };
+
+  const handleUpdateEntityGeometry = (entityId: string, coords: [number, number][], lat: number, lon: number) => {
+    setWs((p) => ({
+      ...p,
+      entities: p.entities.map((e) =>
+        e.id === entityId
+          ? { ...e, coords, lat, lon, updatedAt: new Date().toISOString(), updatedBy: activeSession.username, version: e.version + 1 }
+          : e
+      ),
+      dirtyIds: Array.from(new Set([...(p.dirtyIds || []), entityId])),
+    }));
+    enqueueSync('UPDATE', entityId, `Édition géométrie (${coords.length} sommets)`);
+    showToast(`Géométrie mise à jour (${coords.length} sommets).`, 'info');
+  };
+
+  const handleToggleSwitchState = (entity: NetworkEntity) => {
+    const nextState = String(entity.attrs?.etatOrgane || 'FERME').toUpperCase() === 'OUVERT' ? 'FERME' : 'OUVERT';
+    setWs((p) => ({
+      ...p,
+      entities: p.entities.map((e) =>
+        e.id === entity.id
+          ? { ...e, attrs: { ...e.attrs, etatOrgane: nextState }, updatedAt: new Date().toISOString(), updatedBy: activeSession.username, version: e.version + 1 }
+          : e
+      ),
+      dirtyIds: Array.from(new Set([...(p.dirtyIds || []), entity.id])),
+    }));
+    enqueueSync('UPDATE', entity.id, `État organe constaté : ${nextState}`);
+    showToast(`État organe de coupure constaté : ${nextState} (observation uniquement, aucune manœuvre).`, 'info');
+    setActiveTrace(null);
+  };
+
+  const handleSaveAssignment = async (assignment: WorkforceAssignment) => {
+    setWs((p) => {
+      const list = p.assignments || [];
+      const exists = list.some((x) => x.id === assignment.id);
+      return {
+        ...p,
+        assignments: exists ? list.map((x) => (x.id === assignment.id ? assignment : x)) : [assignment, ...list],
+      };
+    });
+    enqueueSync('WORKFORCE', assignment.id, `Tournée ${assignment.status} : ${assignment.title}`);
+    if (activeSession.token && isOnline) {
+      try {
+        await apiClient.saveAssignment(activeSession.token, assignment);
+      } catch {
+        // Maintenu dans la file locale pour synchronisation ultérieure
+      }
+    }
+    showToast(`Tournée « ${assignment.title} » enregistrée (${assignment.status}).`, 'success');
+  };
+
+  const handleImportCrm = async (records: CrmSubscriberRecord[]) => {
+    setWs((p) => {
+      const map = new Map((p.crmRecords || []).map((r) => [r.id, r]));
+      for (const r of records) map.set(r.id, r);
+      return { ...p, crmRecords: Array.from(map.values()) };
+    });
+    if (activeSession.token && isOnline) {
+      try {
+        const res = await apiClient.importCrmRecords(activeSession.token, records);
+        showToast(`Import CRM H2MC synchronisé : ${res.imported} fiche(s) acceptée(s).`, 'success');
+        return;
+      } catch (e) {
+        showToast(`Import CRM local OK (serveur : ${(e as Error).message}).`, 'info');
+        return;
+      }
+    }
+    showToast(`Import CRM H2MC local OK : ${records.length} fiche(s).`, 'success');
   };
 
   const handleSplitTroncon = (tronconId: string, splitLat?: number, splitLon?: number) => {
@@ -974,6 +1086,18 @@ export default function App() {
         </nav>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => setShowWorkforceModal(true)}
+            className="px-2 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 hover:bg-slate-700 text-xs font-bold flex items-center gap-1"
+            title="Workforce — Mes tournées assignées"
+          >
+            <ClipboardList className="w-3.5 h-3.5 text-cyan-400" />
+            <span className="hidden md:inline">Tournées</span>
+            <span className="px-1 rounded bg-cyan-600 text-white text-[10px]">
+              {(ws.assignments || []).filter((a) => ['ASSIGNE', 'EN_COURS'].includes(a.status)).length}
+            </span>
+          </button>
           <button type="button" onClick={() => setSunlightMode((s) => !s)} className={`p-1.5 rounded-lg border text-xs font-bold ${sunlightMode ? 'bg-yellow-300 text-black border-black' : 'bg-slate-800 border-slate-700 text-slate-200'}`} title="Mode Plein Soleil">
             <Sun className="w-4 h-4" />
           </button>
@@ -1075,15 +1199,52 @@ export default function App() {
       {/* --- CORPS PRINCIPAL --- */}
       {activeRole === 'arcgis_copil' ? (
         <main className="flex-1 overflow-y-auto p-4 max-w-6xl w-full mx-auto space-y-4">
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             <button type="button" onClick={() => setAdminTab('copil')} className={`px-4 py-2 rounded-xl text-xs font-extrabold flex items-center gap-1.5 ${adminTab === 'copil' ? 'bg-slate-900 text-white' : 'bg-white border border-slate-300 text-slate-700'}`}>
               <BarChart3 className="w-4 h-4" /> COPIL & Reporting (M1–M13)
             </button>
             <button type="button" onClick={() => setAdminTab('arcgis')} className={`px-4 py-2 rounded-xl text-xs font-extrabold flex items-center gap-1.5 ${adminTab === 'arcgis' ? 'bg-slate-900 text-white' : 'bg-white border border-slate-300 text-slate-700'}`}>
               <Server className="w-4 h-4" /> ArcGIS REST / Exports / Sécurité
             </button>
+            <button type="button" onClick={() => setAdminTab('workforce')} className={`px-4 py-2 rounded-xl text-xs font-extrabold flex items-center gap-1.5 ${adminTab === 'workforce' ? 'bg-slate-900 text-white' : 'bg-white border border-slate-300 text-slate-700'}`}>
+              <ClipboardList className="w-4 h-4" /> Workforce ({(ws.assignments || []).length})
+            </button>
+            <button type="button" onClick={() => setAdminTab('crm')} className={`px-4 py-2 rounded-xl text-xs font-extrabold flex items-center gap-1.5 ${adminTab === 'crm' ? 'bg-slate-900 text-white' : 'bg-white border border-slate-300 text-slate-700'}`}>
+              <GitCompare className="w-4 h-4" /> CRM H2MC ({(ws.crmRecords || []).length})
+            </button>
           </div>
-          {adminTab === 'copil' ? (
+          {adminTab === 'workforce' ? (
+            <WorkforcePanel
+              assignments={ws.assignments || []}
+              entities={ws.entities}
+              session={activeSession}
+              onCreateOrUpdate={(a) => void handleSaveAssignment(a)}
+              onFocusPoste={(posteId, lat, lon) => {
+                const target = posteId ? ws.entities.find((e) => e.id === posteId) : undefined;
+                if (target) {
+                  setSelectedEntityId(target.id);
+                  flyTo(target.lat, target.lon, 17);
+                } else if (lat && lon) {
+                  flyTo(lat, lon, 16);
+                }
+                setActiveRole('poste');
+              }}
+            />
+          ) : adminTab === 'crm' ? (
+            <CrmReconciliationPanel
+              crmRecords={ws.crmRecords || []}
+              entities={ws.entities}
+              actor={activeSession.username}
+              canImport={['SUPERVISEUR_N1', 'CONTROLEUR_SENELEC', 'ADMIN_SIG'].includes(activeSession.role)}
+              onImportCrm={(recs) => void handleImportCrm(recs)}
+              onFocusEntity={(ent) => {
+                setSelectedEntityId(ent.id);
+                flyTo(ent.lat, ent.lon, 18);
+                setActiveRole('depart');
+              }}
+              onToast={showToast}
+            />
+          ) : adminTab === 'copil' ? (
             <CopilDashboard
               workspace={ws}
               actor={activeSession.username}
@@ -1133,11 +1294,16 @@ export default function App() {
               {/* --- VUE ÉQUIPE POSTE --- */}
               {activeRole === 'poste' && (
                 <div className="space-y-3 text-xs">
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center justify-between gap-1.5">
                     <h2 className="font-extrabold text-sm truncate">Postes HTA/BT ({filteredPostes.length})</h2>
-                    <button type="button" onClick={() => setCaptureMode({ type: 'POSTE_HTA_BT' })} className="px-2.5 py-1.5 rounded-lg bg-blue-600 text-white font-bold flex items-center gap-1 shrink-0">
-                      <Plus className="w-3.5 h-3.5" /> Poste
-                    </button>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button type="button" onClick={() => { setCaptureMode({ type: 'POSTE_HTA_BT', geomOverride: 'Polygon' }); setDraftCoords([]); }} className="px-2 py-1.5 rounded-lg bg-indigo-600 text-white font-bold flex items-center gap-1" title="Tracer l'emprise au sol d'un poste (polygone)">
+                        <Pentagon className="w-3.5 h-3.5" /> Emprise
+                      </button>
+                      <button type="button" onClick={() => setCaptureMode({ type: 'POSTE_HTA_BT' })} className="px-2.5 py-1.5 rounded-lg bg-blue-600 text-white font-bold flex items-center gap-1">
+                        <Plus className="w-3.5 h-3.5" /> Poste
+                      </button>
+                    </div>
                   </div>
                   <div className="grid grid-cols-2 gap-1.5">
                     <input type="text" value={posteSearch} onChange={(e) => setPosteSearch(e.target.value)} placeholder="Rechercher poste / SD…" className="px-2 py-1.5 rounded border border-slate-300" />
@@ -1363,6 +1529,9 @@ export default function App() {
               onFinishDraft={handleFinishDraft}
               onCancelCapture={() => { setCaptureMode(null); setDraftCoords([]); }}
               onSplitTroncon={handleSplitTroncon}
+              onUpdateEntityGeometry={handleUpdateEntityGeometry}
+              highlightedEntityIds={activeTrace ? new Set(activeTrace.visitedIds) : undefined}
+              barrierEntityIds={activeTrace ? new Set(activeTrace.barrierIds) : undefined}
               onOpenOfflineTiles={() => setShowOfflineModal(true)}
               isOnline={isOnline}
               sunlightMode={sunlightMode}
@@ -1390,8 +1559,19 @@ export default function App() {
                   <div>GlobalID : {selectedEntity.globalId}</div>
                   <div>Créé par : <strong>{selectedEntity.createdBy}</strong> · {formatDateTimeFR(selectedEntity.createdAt)}</div>
                   <div>Modifié par : <strong>{selectedEntity.updatedBy}</strong></div>
-                  <div>GPS : {selectedEntity.lat.toFixed(6)}, {selectedEntity.lon.toFixed(6)} (±{selectedEntity.precisionGps} m)</div>
+                  <div>GPS : {selectedEntity.lat.toFixed(6)}, {selectedEntity.lon.toFixed(6)} (±{selectedEntity.precisionGps} m){typeof selectedEntity.altitudeM === 'number' ? ` · Z=${selectedEntity.altitudeM.toFixed(1)} m` : ''}</div>
+                  {getEntityGeometryType(selectedEntity) === 'Polygon' && selectedEntity.coords && selectedEntity.coords.length >= 3 && (
+                    <div>Emprise polygone : <strong>{Math.round(computePolygonAreaM2(selectedEntity.coords))} m²</strong> ({selectedEntity.coords.length} sommets)</div>
+                  )}
                 </div>
+
+                <UtilityNetworkPanel
+                  entity={selectedEntity}
+                  entities={ws.entities}
+                  activeTrace={activeTrace}
+                  onSetTrace={setActiveTrace}
+                  onToggleSwitchState={handleToggleSwitchState}
+                />
 
                 <div>
                   <label className="block font-bold text-slate-700 mb-1">Statut de rattachement (p. 29)</label>
@@ -1432,28 +1612,41 @@ export default function App() {
 
                 <PhotoField
                   photo={selectedEntity.photoId ? ws.photos[selectedEntity.photoId] || null : null}
+                  photos={getEntityPhotoIds(selectedEntity).map((id) => ws.photos[id]).filter(Boolean) as FieldPhoto[]}
                   expectedFileName={buildSenelecPhotoName({ delegation: selectedEntity.delegation, idPoste: indexes.fkMap.get(selectedEntity.id)?.ID_POSTE, idDepart: indexes.fkMap.get(selectedEntity.id)?.ID_DEPART, objetTag: OBJECT_TYPE_MAP[selectedEntity.type].tag, idObjet: selectedEntity.code })}
                   delegation={selectedEntity.delegation}
                   title={selectedEntity.label}
                   lat={selectedEntity.lat}
                   lon={selectedEntity.lon}
+                  altitudeM={selectedEntity.altitudeM ?? liveGps?.altitudeM ?? null}
+                  hdop={liveGps?.hdop ?? null}
                   actor={activeSession.username}
                   authToken={activeSession.token}
-                  onChange={(ph) => {
-                    if (ph) {
-                      setWs((p) => ({
+                  onChange={() => {}}
+                  onChangeMany={(nextList) => {
+                    setWs((p) => {
+                      const nextPhotos = { ...p.photos };
+                      for (const ph of nextList) nextPhotos[ph.id] = ph;
+                      const ids = nextList.map((ph) => ph.id);
+                      return {
                         ...p,
-                        photos: { ...p.photos, [ph.id]: ph },
-                        entities: p.entities.map((x) => (x.id === selectedEntity.id ? { ...x, photoId: ph.id, photoRejected: false, photoRejectReason: undefined } : x)),
+                        photos: nextPhotos,
+                        entities: p.entities.map((x) =>
+                          x.id === selectedEntity.id
+                            ? {
+                                ...x,
+                                photoId: ids[0] || null,
+                                photoIds: ids.length ? ids : undefined,
+                                photoRejected: ids.length ? false : x.photoRejected,
+                                photoRejectReason: ids.length ? undefined : x.photoRejectReason,
+                              }
+                            : x
+                        ),
                         dirtyIds: Array.from(new Set([...(p.dirtyIds || []), selectedEntity.id])),
-                      }));
-                      enqueueSync('PHOTO', ph.id, `Photo ${selectedEntity.code}`);
-                    } else {
-                      setWs((p) => ({
-                        ...p,
-                        entities: p.entities.map((x) => (x.id === selectedEntity.id ? { ...x, photoId: null } : x)),
-                        dirtyIds: Array.from(new Set([...(p.dirtyIds || []), selectedEntity.id])),
-                      }));
+                      };
+                    });
+                    for (const ph of nextList) {
+                      if (!ws.photos[ph.id]) enqueueSync('PHOTO', ph.id, `Photo ${selectedEntity.code}`);
                     }
                   }}
                 />
@@ -1530,16 +1723,41 @@ export default function App() {
                 bloomWarning={bloomWarning}
               />
 
+              <div className="grid grid-cols-2 gap-2 text-xs">
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">Altitude Z (m, 3D optionnel)</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    value={captureForm.altitudeM ?? ''}
+                    onChange={(e) => setCaptureForm((f) => f && { ...f, altitudeM: e.target.value === '' ? null : Number(e.target.value) })}
+                    placeholder={liveGps?.altitudeM != null ? `${liveGps.altitudeM.toFixed(1)}` : 'Ex. 18.5'}
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">Géométrie</label>
+                  <div className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 font-mono text-slate-700">
+                    {captureForm.geometryType || OBJECT_TYPE_MAP[captureForm.type].geom}
+                    {captureForm.geometryType === 'Polygon' && captureForm.coords ? ` (${Math.round(computePolygonAreaM2(captureForm.coords))} m²)` : ''}
+                  </div>
+                </div>
+              </div>
+
               <PhotoField
-                photo={captureForm.photo}
+                photo={captureForm.photos[0] || captureForm.photo}
+                photos={captureForm.photos}
                 expectedFileName={buildSenelecPhotoName({ delegation: captureForm.delegation, objetTag: OBJECT_TYPE_MAP[captureForm.type].tag, idObjet: captureForm.id })}
                 delegation={captureForm.delegation}
                 title={captureForm.label || captureForm.id}
                 lat={captureForm.lat}
                 lon={captureForm.lon}
+                altitudeM={captureForm.altitudeM ?? liveGps?.altitudeM ?? null}
+                hdop={liveGps?.hdop ?? null}
                 actor={activeSession.username}
                 authToken={activeSession.token}
-                onChange={(photo) => setCaptureForm((f) => f && { ...f, photo })}
+                onChange={(photo) => setCaptureForm((f) => f && { ...f, photo, photos: photo ? [photo] : [] })}
+                onChangeMany={(photos) => setCaptureForm((f) => f && { ...f, photos, photo: photos[0] || null })}
                 compact
               />
             </div>
@@ -1699,6 +1917,41 @@ export default function App() {
             {unlockError && <div className="text-xs font-bold text-red-600">{unlockError}</div>}
             <button type="submit" className="w-full py-2 rounded-lg bg-slate-900 text-white text-xs font-extrabold">Déverrouiller</button>
           </form>
+        </div>
+      )}
+
+      {/* Modale Workforce accessible à tous les profils (agents & superviseurs) */}
+      {showWorkforceModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+          <div className="bg-slate-50 rounded-2xl shadow-2xl border border-slate-200 w-full max-w-3xl max-h-[85vh] flex flex-col overflow-hidden">
+            <div className="px-4 py-3 bg-slate-900 text-white flex items-center justify-between">
+              <span className="font-extrabold text-sm flex items-center gap-2">
+                <ClipboardList className="w-4 h-4 text-cyan-400" /> Workforce — Tournées assignées
+              </span>
+              <button type="button" onClick={() => setShowWorkforceModal(false)} className="p-1 rounded hover:bg-slate-800">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-4">
+              <WorkforcePanel
+                assignments={ws.assignments || []}
+                entities={ws.entities}
+                session={activeSession}
+                onCreateOrUpdate={(a) => void handleSaveAssignment(a)}
+                onFocusPoste={(posteId, lat, lon) => {
+                  setShowWorkforceModal(false);
+                  const target = posteId ? ws.entities.find((e) => e.id === posteId) : undefined;
+                  if (target) {
+                    setSelectedEntityId(target.id);
+                    flyTo(target.lat, target.lon, 17);
+                  } else if (lat && lon) {
+                    flyTo(lat, lon, 16);
+                  }
+                  if (activeRole === 'arcgis_copil') setActiveRole('poste');
+                }}
+              />
+            </div>
+          </div>
         </div>
       )}
 

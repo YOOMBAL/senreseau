@@ -129,13 +129,13 @@ npx cap sync android
 
 ---
 
-## 5. Évolutions fonctionnelles complémentaires (hors périmètre v2.0)
+## 5. Évolutions fonctionnelles complémentaires (Lot E — implémentées en v2.1)
 
-Ces capacités ne sont pas implémentées en v2.0 et relèvent d'une phase ultérieure si Senelec les demande :
-- **Multi-photos par objet** (actuellement 1 `photoId` par objet, les sous-objets ayant chacun leur propre photo) et **ré-injection EXIF** dans le JPEG (le GPS et l'horodatage sont conservés dans les métadonnées, le manifeste CSV et le filigrane visuel sur la photo).
-- **Exports bureautiques natifs** `.pdf`, `.docx` et `.xlsx` (les 5 rapports Annexe C.2 sont générés en `.md` et `.html` imprimables en PDF via le navigateur).
-- **Édition SIG avancée / Utility Network** : déplacement interactif de sommets existants (*vertex editing*), géométries Polygone et altitude Z (3D), connectivité **ArcGIS Utility Network** (terminaux, traçage amont/aval avec organes de coupure), évaluateur Arcade étendu.
-- **Pilotage & CRM** : assignation de tournées temps réel (*Workforce*) et import/réconciliation automatique du fichier abonnés CRM Senelec (H2MC) pour le rapprochement Lot 1 / Lot 2.
+Toutes les évolutions fonctionnelles complémentaires précédemment hors périmètre v2.0 sont désormais **implémentées et couvertes par tests (`tests/lotE.evolutions.test.ts`)** :
+- **Multi-photos par objet & ré-injection EXIF JPEG** : galerie multi-photos (`photoIds[]`, sélection de photo principale, rétrocompatible `photoId`, règle `Q05`, manifeste photos, ACL serveur `/api/photos/:id` et pièces jointes ArcGIS `/addAttachment`) + ré-injection EXIF APP1 en pur TypeScript (`src/domain/exif.ts` : GPS lat/lon DMS, altitude Z, DOP, `DateTimeOriginal`, `Software`, `ImageDescription`, badge `EXIF` dans `PhotoField.tsx`).
+- **Exports bureautiques natifs `.pdf`, `.docx` et `.xlsx`** : module `src/domain/officeExports.ts` (`jsPDF` + `jspdf-autotable`, `docx`, et générateur OOXML `.xlsx` natif via `jszip` sans dépendance `xlsx`), disponible pour les 5 rapports Annexe C.2 (`.pdf`, `.docx`, `.xlsx`, `.md`, `.html`), le classeur global multi-onglets et l'export de réconciliation CRM H2MC (zéro donnée financière).
+- **Édition SIG avancée, 3D Z & Utility Network** : édition interactive des sommets déplaçables et suppression par double-clic (*vertex editing* MapLibre GL JS & Leaflet 2D), saisie et rendu de géométries **Polygone** (emprises de postes avec surface en m², GeoJSON, EsriJSON, Shapefile `rgcs_polygones.*`, GeoPackage 1.3 conditionnel) et altitude **Z (3D)** (`altitudeM`, `coordsZ`, schéma SQLite + PostGIS), moteur **Utility Network** (`src/domain/utilityNetwork.ts` + `UtilityNetworkPanel.tsx` : terminaux `terminalLinks`, traçage amont/aval avec barrières sur organes de coupure ouverts — constat uniquement, aucune manœuvre) et **évaluateur Arcade étendu sécurisé** (`src/domain/arcade.ts`, sans `eval`, prévisualisation/application des champs calculés et validations dans `SmartFormRenderer.tsx`).
+- **Workforce (assignation de tournées) & réconciliation CRM H2MC** : panneau et modale `WorkforcePanel.tsx` + API RBAC `/api/workforce/assignments` + sync bidirectionnelle, et module `src/domain/crmReconciliation.ts` + `CrmReconciliationPanel.tsx` + API `/api/crm/records` et `/api/crm/import` (`EXPORT_ROLES`, isolation par délégation, filtrage automatique §6.4 CDP des colonnes téléphone et commerciales).
 
 ---
 

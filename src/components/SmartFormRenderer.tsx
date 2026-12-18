@@ -1,5 +1,6 @@
 import React from 'react';
-import { AlertOctagon, ScanBarcode } from 'lucide-react';
+import { AlertOctagon, Calculator, ScanBarcode } from 'lucide-react';
+import { evaluateArcadeExpression } from '../domain/arcade';
 import { containsSenegalPhone } from '../domain/engineering';
 import { evaluateArcadeCondition, type SmartFormSchema } from '../domain/smartForms';
 
@@ -27,7 +28,12 @@ export function SmartFormRenderer({
       {schema.fields.map((field) => {
         if (!evaluateArcadeCondition(field.visibleWhen, attrs)) return null;
         const required = Boolean(field.required || (field.requiredWhen && evaluateArcadeCondition(field.requiredWhen, attrs)));
-        const val = attrs[field.name] ?? field.defaultValue ?? '';
+        let computedVal: unknown = undefined;
+        if (field.calculateExpr) {
+          try { computedVal = evaluateArcadeExpression(field.calculateExpr, { feature: attrs }); } catch { /* ignore */ }
+        }
+        const validationOk = field.validateExpr ? evaluateArcadeCondition(field.validateExpr, attrs) : true;
+        const val = attrs[field.name] ?? computedVal ?? field.defaultValue ?? '';
         const phoneBlocked =
           field.name !== 'numeroSerie' &&
           field.name !== 'numeroEtiquette' &&
@@ -137,6 +143,20 @@ export function SmartFormRenderer({
                 <AlertOctagon className="w-3.5 h-3.5" />
                 Numéro de téléphone détecté : collecte strictement interdite (§6.4 CDP Sénégal).
               </p>
+            )}
+            {!validationOk && (
+              <p className="text-[11px] font-bold text-amber-800 flex items-center gap-1">
+                <AlertOctagon className="w-3.5 h-3.5" />
+                {field.validateMessage || `Contrainte Arcade non satisfaite : ${field.validateExpr}`}
+              </p>
+            )}
+            {field.calculateExpr && computedVal !== undefined && (
+              <div className="flex items-center justify-between text-[10px] text-indigo-700 bg-indigo-50 border border-indigo-200 rounded px-2 py-0.5">
+                <span className="flex items-center gap-1 font-mono truncate"><Calculator className="w-3 h-3 shrink-0" /> Arcade : {String(computedVal)}</span>
+                {String(attrs[field.name] ?? '') !== String(computedVal) && (
+                  <button type="button" onClick={() => setField(field.name, computedVal)} className="font-bold underline shrink-0 ml-2">Appliquer</button>
+                )}
+              </div>
             )}
           </div>
         );

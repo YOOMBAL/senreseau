@@ -2,6 +2,7 @@ import type { SerializedBloomFilter } from '../domain/bloomFilter';
 import type {
   AuditLogEntry,
   AuthRole,
+  CrmSubscriberRecord,
   CrsCode,
   DelegationCode,
   NetworkEntity,
@@ -10,6 +11,7 @@ import type {
   QualityConfig,
   SyncConflict,
   UserSession,
+  WorkforceAssignment,
 } from '../domain/types';
 
 /* ============================================================================
@@ -215,6 +217,18 @@ export const apiClient = {
 
   // OGC API Features helper
   ogcCollections: (token: string) => apiFetch<{ collections: { id: string; title: string; links: { href: string }[] }[] }>('/api/ogc/collections', { token }),
+
+  // Workforce (tournées terrain)
+  listAssignments: (token: string) => apiFetch<{ assignments: WorkforceAssignment[] }>('/api/workforce/assignments', { token }),
+  saveAssignment: (token: string, assignment: WorkforceAssignment) =>
+    apiFetch<{ assignment: WorkforceAssignment }>('/api/workforce/assignments', { method: 'POST', token, body: assignment }),
+  updateAssignmentStatus: (token: string, id: string, patch: Partial<WorkforceAssignment>) =>
+    apiFetch<{ assignment: WorkforceAssignment }>(`/api/workforce/assignments/${encodeURIComponent(id)}`, { method: 'PUT', token, body: patch }),
+
+  // CRM H2MC (réconciliation Lot 1 / Lot 2 — sans téléphone ni donnée financière)
+  listCrmRecords: (token: string) => apiFetch<{ records: CrmSubscriberRecord[] }>('/api/crm/records', { token }),
+  importCrmRecords: (token: string, records: CrmSubscriberRecord[]) =>
+    apiFetch<{ imported: number; total: number; rejectedCount: number }>('/api/crm/import', { method: 'POST', token, body: { records } }),
 
   syncEntitiesDelta: async (token: string, entities: NetworkEntity[], deleteIds: string[], deviceId: string) =>
     apiClient.pushSync(token, { entities, deleteIds, deviceId }),

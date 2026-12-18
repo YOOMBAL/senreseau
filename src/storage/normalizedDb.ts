@@ -1,3 +1,4 @@
+import { injectExifIntoJpegBytes, type ExifMetadataInput } from '../domain/exif';
 import type {
   AuditLogEntry,
   FieldPhoto,
@@ -163,8 +164,9 @@ export async function compressImageFileToBlob(
   file: Blob,
   maxDimension = 1600,
   quality = 0.78,
-  watermarkText?: string
-): Promise<{ blob: Blob; dataUrl: string; sizeBytes: number; mimeType: string }> {
+  watermarkText?: string,
+  exifMeta?: ExifMetadataInput
+): Promise<{ blob: Blob; dataUrl: string; sizeBytes: number; mimeType: string; exifInjected: boolean }> {
   const dataUrlOrig = await new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result));
@@ -173,7 +175,7 @@ export async function compressImageFileToBlob(
   });
 
   if (typeof document === 'undefined') {
-    return { blob: file, dataUrl: dataUrlOrig, sizeBytes: file.size, mimeType: file.type || 'image/jpeg' };
+    return { blob: file, dataUrl: dataUrlOrig, sizeBytes: file.size, mimeType: file.type || 'image/jpeg', exifInjected: false };
   }
 
   return new Promise((resolve) => {
@@ -190,7 +192,7 @@ export async function compressImageFileToBlob(
       canvas.height = height;
       const ctx = canvas.getContext('2d');
       if (!ctx) {
-        resolve({ blob: file, dataUrl: dataUrlOrig, sizeBytes: file.size, mimeType: file.type || 'image/jpeg' });
+        resolve({ blob: file, dataUrl: dataUrlOrig, sizeBytes: file.size, mimeType: file.type || 'image/jpeg', exifInjected: false });
         return;
       }
       ctx.drawImage(img, 0, 0, width, height);
@@ -206,22 +208,34 @@ export async function compressImageFileToBlob(
         ctx.fillText(watermarkText.slice(0, 120), pad, height - barH / 2);
       }
       canvas.toBlob(
-        (blob) => {
+        async (blob) => {
           if (!blob) {
-            resolve({ blob: file, dataUrl: dataUrlOrig, sizeBytes: file.size, mimeType: 'image/jpeg' });
+            resolve({ blob: file, dataUrl: dataUrlOrig, sizeBytes: file.size, mimeType: 'image/jpeg', exifInjected: false });
             return;
           }
-          const reader = new FileReader();
-          reader.onload = () =>
-            resolve({ blob, dataUrl: String(reader.result), sizeBytes: blob.size, mimeType: 'image/jpeg' });
-          reader.readAsDataURL(blob);
+          let finalBlob = blob;
+          let exifInjected = false;
+          if (exifMeta) {
+            try {
+              const raw = new Uint8Array(await blob.arrayBuffer());
+              const injected = injectExifIntoJpegBytes(raw, exifMeta);
+              if (injected !== raw) {
+                finalBlob = new Blob([injected.buffer.slice(injected.byteOffset, injected.byteOffset + injected.byteLength) as ArrayBuffer], { type: 'image/jpeg' });
+                exifInjected = true;
+              }
+            } catch {
+              // Conserve le JPEG sans EXIF en cas d'erreur inattendue
+            }
+          }
+          const b64 = bytesToBase64(new Uint8Array(await finalBlob.arrayBuffer()));
+          resolve({ blob: finalBlob, dataUrl: `data:image/jpeg;base64,${b64}`, sizeBytes: finalBlob.size, mimeType: 'image/jpeg', exifInjected });
         },
         'image/jpeg',
         quality
       );
     };
     img.onerror = () =>
-      resolve({ blob: file, dataUrl: dataUrlOrig, sizeBytes: file.size, mimeType: file.type || 'image/jpeg' });
+      resolve({ blob: file, dataUrl: dataUrlOrig, sizeBytes: file.size, mimeType: file.type || 'image/jpeg', exifInjected: false });
     img.src = dataUrlOrig;
   });
 }
@@ -293,6 +307,8 @@ export async function saveWorkspaceNormalized(
     lastSyncAt: ws.lastSyncAt,
     hse: ws.hse,
     hseLogs: ws.hseLogs || [],
+    assignments: ws.assignments || [],
+    crmRecords: ws.crmRecords || [],
     n1Validations: ws.n1Validations,
     receptions: ws.receptions,
     risks: ws.risks,

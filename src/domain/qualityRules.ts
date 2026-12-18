@@ -140,7 +140,8 @@ export function evaluateQualityReport(params: {
   // Q05 : Présence & conformité photo terrain (rejet photo superviseur bloquant)
   let q05Ok = 0;
   for (const e of withPhotoReq) {
-    const hasPhoto = Boolean(e.photoId && params.photos[e.photoId]);
+    const allIds = Array.from(new Set([...(e.photoId ? [e.photoId] : []), ...(e.photoIds || [])]));
+    const hasPhoto = allIds.some((pid) => Boolean(params.photos[pid]));
     if (!hasPhoto) {
       addErr('Q05', e, `Photo terrain obligatoire manquante (convention Senelec requise).`);
     } else if (e.photoRejected) {

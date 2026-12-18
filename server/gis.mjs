@@ -56,6 +56,29 @@ function encodeGpkgLineString(pts, srid) {
   return buf;
 }
 
+function encodeGpkgPolygon(pts, srid) {
+  const ring = [...pts];
+  if (ring.length >= 3 && (ring[0][0] !== ring[ring.length - 1][0] || ring[0][1] !== ring[ring.length - 1][1])) {
+    ring.push([...ring[0]]);
+  }
+  const buf = Buffer.alloc(8 + 13 + ring.length * 16);
+  buf.write('GP', 0, 'ascii');
+  buf.writeUInt8(0, 2);
+  buf.writeUInt8(0b00000001, 3);
+  buf.writeInt32LE(srid, 4);
+  buf.writeUInt8(1, 8); // WKB NDR
+  buf.writeUInt32LE(3, 9); // Polygon
+  buf.writeUInt32LE(1, 13); // numRings
+  buf.writeUInt32LE(ring.length, 17); // numPoints
+  let off = 21;
+  for (const [x, y] of ring) {
+    buf.writeDoubleLE(x, off);
+    buf.writeDoubleLE(y, off + 8);
+    off += 16;
+  }
+  return buf;
+}
+
 const LINE_TYPES = new Set(['DEPART_BT', 'TRONCON_BT', 'BRANCHEMENT']);
 
 // Génère un véritable fichier OGC GeoPackage 1.3 (.gpkg) compatible QGIS & ArcGIS Pro
@@ -137,8 +160,10 @@ export function buildGeoPackageBuffer(entities, crs = 'EPSG:4326') {
       `);
     };
 
+    const hasPolygons = entities.some((e) => e.geometryType === 'Polygon' && Array.isArray(e.coords) && e.coords.length >= 3);
     createLayerTable('rgcs_points');
     createLayerTable('rgcs_lignes');
+    if (hasPolygons) createLayerTable('rgcs_polygones');
 
     const insPt = db.prepare(`
       INSERT INTO rgcs_points (geom, global_id, id_objet, type_objet, libelle, delegation, sd, parent_id, statut_rattachement, precision_gnss_m, etat_constate, creator, creation_date, editor, edit_date, attrs_json)
@@ -148,9 +173,16 @@ export function buildGeoPackageBuffer(entities, crs = 'EPSG:4326') {
       INSERT INTO rgcs_lignes (geom, global_id, id_objet, type_objet, libelle, delegation, sd, parent_id, statut_rattachement, precision_gnss_m, etat_constate, creator, creation_date, editor, edit_date, attrs_json)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
+    const insPg = hasPolygons
+      ? db.prepare(`
+          INSERT INTO rgcs_polygones (geom, global_id, id_objet, type_objet, libelle, delegation, sd, parent_id, statut_rattachement, precision_gnss_m, etat_constate, creator, creation_date, editor, edit_date, attrs_json)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `)
+      : null;
 
     const bboxPt = [Infinity, Infinity, -Infinity, -Infinity];
     const bboxLn = [Infinity, Infinity, -Infinity, -Infinity];
+    const bboxPg = [Infinity, Infinity, -Infinity, -Infinity];
     const expand = (b, x, y) => {
       if (x < b[0]) b[0] = x;
       if (y < b[1]) b[1] = y;
@@ -160,7 +192,21 @@ export function buildGeoPackageBuffer(entities, crs = 'EPSG:4326') {
 
     for (const e of entities) {
       const attrs = e.attrs || {};
-      if (LINE_TYPES.has(e.type)) {
+      const isPoly = insPg && e.geometryType === 'Polygon' && Array.isArray(e.coords) && e.coords.length >= 3;
+      if (isPoly) {
+        const pts = e.coords.map(([lat, lon]) => {
+          const p = projectCoord(lon, lat, srid);
+          expand(bboxPg, p[0], p[1]);
+          return p;
+        });
+        insPg.run(
+          encodeGpkgPolygon(pts, srid),
+          e.globalId || e.id, e.code || e.id, e.type, e.label || '', e.delegation || '',
+          e.sd || attrs.sd || '', e.parentId || null, e.attachmentStatus || 'CONFIRME',
+          Number(e.precisionGps) || 0, attrs.etatConstate || '', e.createdBy || '',
+          e.createdAt || '', e.updatedBy || '', e.updatedAt || '', JSON.stringify(attrs)
+        );
+      } else if (LINE_TYPES.has(e.type) || e.geometryType === 'LineString') {
         const raw = Array.isArray(e.coords) && e.coords.length >= 2
           ? e.coords
           : [[e.lat, e.lon], [e.lat, e.lon + 0.0001]];
@@ -198,12 +244,17 @@ export function buildGeoPackageBuffer(entities, crs = 'EPSG:4326') {
     );
     insCont.run('rgcs_points', 'features', 'RGCS Points', 'Ouvrages ponctuels RGCS Senelec', now, bp[0], bp[1], bp[2], bp[3], srid);
     insCont.run('rgcs_lignes', 'features', 'RGCS Lignes', 'Tronçons et branchements RGCS Senelec', now, bl[0], bl[1], bl[2], bl[3], srid);
+    if (hasPolygons) {
+      const bg = fin(bboxPg);
+      insCont.run('rgcs_polygones', 'features', 'RGCS Polygones', 'Emprises polygonales RGCS Senelec', now, bg[0], bg[1], bg[2], bg[3], srid);
+    }
 
     const insGc = db.prepare(
       'INSERT INTO gpkg_geometry_columns (table_name, column_name, geometry_type_name, srs_id, z, m) VALUES (?, ?, ?, ?, ?, ?)'
     );
     insGc.run('rgcs_points', 'geom', 'POINT', srid, 0, 0);
     insGc.run('rgcs_lignes', 'geom', 'LINESTRING', srid, 0, 0);
+    if (hasPolygons) insGc.run('rgcs_polygones', 'geom', 'POLYGON', srid, 0, 0);
   } finally {
     db.close();
   }
@@ -270,20 +321,22 @@ export async function exportFileGeodatabaseViaGdal(entities, crs = 'EPSG:4326') 
 
 export function entitiesToGeoJsonServer(entities, crs = 'EPSG:4326') {
   const srid = crs === 'EPSG:32628' ? 32628 : 4326;
+  const withZ = (xy, z) => (typeof z === 'number' && Number.isFinite(z) ? [xy[0], xy[1], z] : xy);
   const features = entities.map((e) => {
-    const isLine = LINE_TYPES.has(e.type);
-    const geometry = isLine
-      ? {
-          type: 'LineString',
-          coordinates: (Array.isArray(e.coords) && e.coords.length >= 2
-            ? e.coords
-            : [[e.lat, e.lon], [e.lat, e.lon + 0.0001]]
-          ).map(([lat, lon]) => projectCoord(lon, lat, srid)),
-        }
-      : {
-          type: 'Point',
-          coordinates: projectCoord(e.lon, e.lat, srid),
-        };
+    const zVal = e.altitudeM ?? e.gnssMeta?.altitudeM ?? null;
+    const isPoly = e.geometryType === 'Polygon' && Array.isArray(e.coords) && e.coords.length >= 3;
+    const isLine = !isPoly && (LINE_TYPES.has(e.type) || e.geometryType === 'LineString');
+    let geometry;
+    if (isPoly) {
+      const ring = e.coords.map(([lat, lon], i) => withZ(projectCoord(lon, lat, srid), e.coordsZ?.[i] ?? zVal));
+      if (ring[0][0] !== ring[ring.length - 1][0] || ring[0][1] !== ring[ring.length - 1][1]) ring.push([...ring[0]]);
+      geometry = { type: 'Polygon', coordinates: [ring] };
+    } else if (isLine) {
+      const raw = Array.isArray(e.coords) && e.coords.length >= 2 ? e.coords : [[e.lat, e.lon], [e.lat, e.lon + 0.0001]];
+      geometry = { type: 'LineString', coordinates: raw.map(([lat, lon], i) => withZ(projectCoord(lon, lat, srid), e.coordsZ?.[i] ?? zVal)) };
+    } else {
+      geometry = { type: 'Point', coordinates: withZ(projectCoord(e.lon, e.lat, srid), zVal) };
+    }
     return {
       type: 'Feature',
       id: e.id,

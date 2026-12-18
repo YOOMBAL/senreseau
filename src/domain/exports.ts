@@ -6,6 +6,7 @@ import {
   projectLonLat,
   utm28nToWgs84,
 } from './engineering';
+import { computePolygonAreaM2, getEntityPhotoIds } from './utilityNetwork';
 import type {
   AnomalyRecord,
   CrsCode,
@@ -60,7 +61,7 @@ export function buildGeoJSONExport(params: {
   delegationFilter?: string;
   posteFilter?: string;
   layerFilter?: string;
-  geomFilter?: 'all' | 'points' | 'lines';
+  geomFilter?: 'all' | 'points' | 'lines' | 'polygons';
   crs?: CrsCode;
   n1Validations?: Record<string, N1PosteValidation>;
   receptions?: Record<string, PosteReceptionRecord>;
@@ -68,6 +69,8 @@ export function buildGeoJSONExport(params: {
   const crs = params.crs || 'EPSG:4326';
   const indexes = buildEntityIndexes(params.entities);
   const features: Record<string, unknown>[] = [];
+  const withZ = (xy: [number, number], z?: number | null) =>
+    typeof z === 'number' && Number.isFinite(z) ? [xy[0], xy[1], z] : xy;
 
   for (const e of params.entities) {
     if (params.delegationFilter && params.delegationFilter !== 'ALL' && e.delegation !== params.delegationFilter) continue;
@@ -76,25 +79,37 @@ export function buildGeoJSONExport(params: {
     if (params.posteFilter && params.posteFilter !== 'ALL' && posteKey !== params.posteFilter) continue;
     const def = OBJECT_TYPE_MAP[e.type];
     if (!def) continue;
-    if (params.geomFilter === 'points' && def.geom !== 'Point') continue;
-    if (params.geomFilter === 'lines' && def.geom !== 'LineString') continue;
+    const isPoly = e.geometryType === 'Polygon' && Array.isArray(e.coords) && e.coords.length >= 3;
+    const isLine = !isPoly && (def.geom === 'LineString' || e.geometryType === 'LineString') && Array.isArray(e.coords) && e.coords.length >= 2;
+    if (params.geomFilter === 'points' && (isPoly || isLine || def.geom !== 'Point')) continue;
+    if (params.geomFilter === 'lines' && !isLine && e.type !== 'DEPART_BT') continue;
+    if (params.geomFilter === 'polygons' && !isPoly) continue;
     if (params.layerFilter && params.layerFilter !== 'ALL' && def.layer !== params.layerFilter) continue;
 
+    const zVal = e.altitudeM ?? e.gnssMeta?.altitudeM ?? null;
     let geometry: Record<string, unknown>;
-    if (e.type === 'DEPART_BT') {
+    if (isPoly && e.coords) {
+      const ring = e.coords.map(([lat, lon], idx) => withZ(projectLonLat(lon, lat, crs), e.coordsZ?.[idx] ?? zVal));
+      const first = ring[0];
+      const last = ring[ring.length - 1];
+      if (first[0] !== last[0] || first[1] !== last[1]) ring.push([...first]);
+      geometry = { type: 'Polygon', coordinates: [ring] };
+    } else if (e.type === 'DEPART_BT') {
       geometry = buildDepartLineCoords(e, indexes, crs);
-    } else if (def.geom === 'LineString' && Array.isArray(e.coords) && e.coords.length >= 2) {
+    } else if (isLine && e.coords) {
       geometry = {
         type: 'LineString',
-        coordinates: e.coords.map(([lat, lon]) => projectLonLat(lon, lat, crs)),
+        coordinates: e.coords.map(([lat, lon], idx) => withZ(projectLonLat(lon, lat, crs), e.coordsZ?.[idx] ?? zVal)),
       };
     } else {
       geometry = {
         type: 'Point',
-        coordinates: projectLonLat(e.lon, e.lat, crs),
+        coordinates: withZ(projectLonLat(e.lon, e.lat, crs), zVal),
       };
     }
 
+    const allPhotoIds = getEntityPhotoIds(e);
+    const photoNames = allPhotoIds.map((id) => params.photos[id]?.fileName).filter(Boolean) as string[];
     const photo = e.photoId ? params.photos[e.photoId] : undefined;
     const n1 = posteKey ? params.n1Validations?.[posteKey] : undefined;
     const rec = posteKey ? params.receptions?.[posteKey] : undefined;
@@ -108,6 +123,9 @@ export function buildGeoJSONExport(params: {
         GlobalID: e.globalId,
         ID_OBJET: e.code || e.id,
         TYPE_OBJET: e.type,
+        TYPE_GEOM: isPoly ? 'Polygon' : isLine ? 'LineString' : 'Point',
+        SURFACE_M2: isPoly ? Math.round(computePolygonAreaM2(e.coords) * 10) / 10 : null,
+        ALTITUDE_Z_M: zVal,
         COUCHE_SIG: def.layer,
         LIBELLE: e.label,
         DELEGATION: e.delegation,
@@ -119,7 +137,9 @@ export function buildGeoJSONExport(params: {
         SOURCE_GNSS: e.gnssMeta?.source || 'SIMULE',
         ECART_GPS_M: e.gnssMeta?.offsetFromGpsM ?? null,
         ETAT_CONSTATE: e.attrs?.etatConstate || e.attrs?.etat || null,
-        PHOTO_NOM: photo?.fileName || null,
+        PHOTO_NOM: photo?.fileName || photoNames[0] || null,
+        PHOTO_NOMS: photoNames.join(';'),
+        NB_PHOTOS: allPhotoIds.length,
         STATUT_REVUE_N1: e.reviewStatus,
         VALIDE_N1: Boolean(n1?.validated),
         STATUT_RECEPTION: rec?.status || 'EN_COLLECTE',
@@ -145,15 +165,33 @@ export function buildEsriJsonFeatures(entities: NetworkEntity[], crs: CrsCode = 
   return entities.map((e) => {
     const def = OBJECT_TYPE_MAP[e.type];
     const fk = indexes.fkMap.get(e.id)!;
+    const zVal = e.altitudeM ?? e.gnssMeta?.altitudeM ?? null;
+    const hasZ = (typeof zVal === 'number' && Number.isFinite(zVal)) || Boolean(e.coordsZ?.some((z) => typeof z === 'number'));
+    const isPoly = e.geometryType === 'Polygon' && Array.isArray(e.coords) && e.coords.length >= 3;
     let geometry: Record<string, unknown>;
-    if (def?.geom === 'LineString' && Array.isArray(e.coords) && e.coords.length >= 2) {
+    if (isPoly && e.coords) {
+      const ring = e.coords.map(([lat, lon], idx) => {
+        const xy = projectLonLat(lon, lat, crs);
+        const z = e.coordsZ?.[idx] ?? zVal;
+        return hasZ ? [xy[0], xy[1], typeof z === 'number' ? z : 0] : xy;
+      });
+      if (ring[0][0] !== ring[ring.length - 1][0] || ring[0][1] !== ring[ring.length - 1][1]) ring.push([...ring[0]]);
+      geometry = { rings: [ring], ...(hasZ ? { hasZ: true } : {}), spatialReference: { wkid } };
+    } else if ((def?.geom === 'LineString' || e.geometryType === 'LineString') && Array.isArray(e.coords) && e.coords.length >= 2) {
       geometry = {
-        paths: [e.coords.map(([lat, lon]) => projectLonLat(lon, lat, crs))],
+        paths: [
+          e.coords.map(([lat, lon], idx) => {
+            const xy = projectLonLat(lon, lat, crs);
+            const z = e.coordsZ?.[idx] ?? zVal;
+            return hasZ ? [xy[0], xy[1], typeof z === 'number' ? z : 0] : xy;
+          }),
+        ],
+        ...(hasZ ? { hasZ: true } : {}),
         spatialReference: { wkid },
       };
     } else {
       const [x, y] = projectLonLat(e.lon, e.lat, crs);
-      geometry = { x, y, spatialReference: { wkid } };
+      geometry = { x, y, ...(hasZ && typeof zVal === 'number' ? { z: zVal } : {}), spatialReference: { wkid } };
     }
     return {
       geometry,
@@ -283,29 +321,33 @@ export function buildPhotoManifestCsv(
   ];
   const rows = [headers.join(sep)];
   for (const e of entities) {
-    if (!e.photoId || !photos[e.photoId]) continue;
-    const p = photos[e.photoId];
+    const pids = getEntityPhotoIds(e);
+    if (pids.length === 0) continue;
     const fk = indexes.fkMap.get(e.id)!;
-    rows.push(
-      [
-        p.fileName,
-        e.type,
-        e.delegation,
-        fk.ID_POSTE || '',
-        fk.ID_DEPART || '',
-        e.code || e.id,
-        e.globalId,
-        e.lat.toFixed(6),
-        e.lon.toFixed(6),
-        p.mimeType,
-        p.sizeBytes || 0,
-        p.capturedAt,
-        p.capturedBy || e.createdBy,
-        e.photoRejected ? 'OUI' : 'NON',
-      ]
-        .map((c) => escapeCsvCell(c, sep))
-        .join(sep)
-    );
+    for (const pid of pids) {
+      const p = photos[pid];
+      if (!p) continue;
+      rows.push(
+        [
+          p.fileName,
+          e.type,
+          e.delegation,
+          fk.ID_POSTE || '',
+          fk.ID_DEPART || '',
+          e.code || e.id,
+          e.globalId,
+          e.lat.toFixed(6),
+          e.lon.toFixed(6),
+          p.mimeType,
+          p.sizeBytes || 0,
+          p.capturedAt,
+          p.capturedBy || e.createdBy,
+          e.photoRejected ? 'OUI' : 'NON',
+        ]
+          .map((c) => escapeCsvCell(c, sep))
+          .join(sep)
+      );
+    }
   }
   for (const a of anomalies) {
     if (!a.photoId || !photos[a.photoId]) continue;
@@ -390,8 +432,10 @@ export async function buildShapefileZip(
   crs: CrsCode = 'EPSG:4326'
 ): Promise<Uint8Array> {
   const zip = new JSZip();
-  const points = entities.filter((e) => OBJECT_TYPE_MAP[e.type]?.geom === 'Point');
-  const lines = entities.filter((e) => OBJECT_TYPE_MAP[e.type]?.geom === 'LineString');
+  const polygons = entities.filter((e) => e.geometryType === 'Polygon' && Array.isArray(e.coords) && e.coords.length >= 3);
+  const polyIds = new Set(polygons.map((e) => e.id));
+  const points = entities.filter((e) => !polyIds.has(e.id) && OBJECT_TYPE_MAP[e.type]?.geom === 'Point');
+  const lines = entities.filter((e) => !polyIds.has(e.id) && OBJECT_TYPE_MAP[e.type]?.geom === 'LineString');
   const fields = [
     { name: 'ID_OBJET', len: 24 },
     { name: 'GLOBALID', len: 38 },
@@ -500,6 +544,61 @@ export async function buildShapefileZip(
     zip.file('rgcs_lignes.cpg', 'UTF-8');
   }
 
+  if (polygons.length > 0) {
+    const geomList = polygons.map((e) => {
+      const pts = (e.coords || []).map(([lat, lon]) => projectLonLat(lon, lat, crs));
+      if (pts.length >= 3 && (pts[0][0] !== pts[pts.length - 1][0] || pts[0][1] !== pts[pts.length - 1][1])) {
+        pts.push([...pts[0]] as [number, number]);
+      }
+      return pts;
+    });
+    const contentSizes = geomList.map((pts) => 4 + 32 + 4 + 4 + 4 + pts.length * 16);
+    const shpLen = 100 + contentSizes.reduce((s, c) => s + 8 + c, 0);
+    const shxLen = 100 + polygons.length * 8;
+    const shp = new DataView(new ArrayBuffer(shpLen));
+    const shx = new DataView(new ArrayBuffer(shxLen));
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    let off = 100;
+    const recs: Record<string, string>[] = [];
+    polygons.forEach((e, i) => {
+      const pts = geomList[i];
+      let b0 = Infinity, b1 = Infinity, b2 = -Infinity, b3 = -Infinity;
+      pts.forEach(([x, y]) => {
+        b0 = Math.min(b0, x); b1 = Math.min(b1, y); b2 = Math.max(b2, x); b3 = Math.max(b3, y);
+        minX = Math.min(minX, x); minY = Math.min(minY, y); maxX = Math.max(maxX, x); maxY = Math.max(maxY, y);
+      });
+      const cLen = contentSizes[i];
+      shp.setInt32(off, i + 1, false);
+      shp.setInt32(off + 4, cLen / 2, false);
+      shx.setInt32(100 + i * 8, off / 2, false);
+      shx.setInt32(100 + i * 8 + 4, cLen / 2, false);
+      shp.setInt32(off + 8, 5, true); // Polygon
+      shp.setFloat64(off + 12, b0, true);
+      shp.setFloat64(off + 20, b1, true);
+      shp.setFloat64(off + 28, b2, true);
+      shp.setFloat64(off + 36, b3, true);
+      shp.setInt32(off + 44, 1, true);
+      shp.setInt32(off + 48, pts.length, true);
+      shp.setInt32(off + 52, 0, true);
+      pts.forEach(([x, y], pi) => {
+        shp.setFloat64(off + 56 + pi * 16, x, true);
+        shp.setFloat64(off + 64 + pi * 16, y, true);
+      });
+      off += 8 + cLen;
+      recs.push({
+        ID_OBJET: e.code, GLOBALID: e.globalId, TYPE: e.type, DELEG: e.delegation,
+        LIBELLE: e.label, ETAT: String(e.attrs?.etatConstate || ''), AUTEUR: e.createdBy,
+      });
+    });
+    writeHeader(shp, shpLen, 5, [minX, minY, maxX, maxY]);
+    writeHeader(shx, shxLen, 5, [minX, minY, maxX, maxY]);
+    zip.file('rgcs_polygones.shp', new Uint8Array(shp.buffer));
+    zip.file('rgcs_polygones.shx', new Uint8Array(shx.buffer));
+    zip.file('rgcs_polygones.dbf', encodeDbf(recs, fields));
+    zip.file('rgcs_polygones.prj', PRJ_WKT[crs]);
+    zip.file('rgcs_polygones.cpg', 'UTF-8');
+  }
+
   return zip.generateAsync({ type: 'uint8array' });
 }
 
@@ -564,15 +663,25 @@ export function parseImportedEntities(
       let lat = 0;
       let lon = 0;
       let coords: [number, number][] | undefined;
+      let coordsZ: (number | null)[] | undefined;
+      let altitudeM: number | null = null;
+      let geometryType: 'Point' | 'LineString' | 'Polygon' | undefined;
 
       if (g.type === 'Point' && Array.isArray(g.coordinates) && g.coordinates.length >= 2) {
-        const [x, y] = g.coordinates as number[];
+        const [x, y, z] = g.coordinates as number[];
         [lat, lon] = toLatLon(Number(x), Number(y));
+        if (typeof z === 'number' && Number.isFinite(z)) altitudeM = z;
       } else if (g.type === 'LineString' && Array.isArray(g.coordinates) && g.coordinates.length >= 2) {
-        coords = (g.coordinates as number[][]).map((pt) => toLatLon(Number(pt[0]), Number(pt[1])));
+        const arr = g.coordinates as number[][];
+        coords = arr.map((pt) => toLatLon(Number(pt[0]), Number(pt[1])));
+        if (arr.some((pt) => typeof pt[2] === 'number' && Number.isFinite(pt[2]))) {
+          coordsZ = arr.map((pt) => (typeof pt[2] === 'number' && Number.isFinite(pt[2]) ? pt[2] : null));
+          altitudeM = coordsZ.find((z) => z !== null) ?? null;
+        }
         const mid = coords[Math.floor(coords.length / 2)];
         lat = mid[0];
         lon = mid[1];
+        geometryType = 'LineString';
       } else if (g.type === 'MultiLineString' && Array.isArray(g.coordinates) && g.coordinates.length > 0) {
         const first = (g.coordinates as number[][][])[0];
         if (!Array.isArray(first) || first.length < 2) continue;
@@ -580,6 +689,21 @@ export function parseImportedEntities(
         const mid = coords[Math.floor(coords.length / 2)];
         lat = mid[0];
         lon = mid[1];
+        geometryType = 'LineString';
+      } else if (g.type === 'Polygon' && Array.isArray(g.coordinates) && g.coordinates.length > 0) {
+        const ring = (g.coordinates as number[][][])[0];
+        if (!Array.isArray(ring) || ring.length < 3) continue;
+        coords = ring.map((pt) => toLatLon(Number(pt[0]), Number(pt[1])));
+        if (coords.length > 3 && coords[0][0] === coords[coords.length - 1][0] && coords[0][1] === coords[coords.length - 1][1]) {
+          coords.pop();
+        }
+        if (ring.some((pt) => typeof pt[2] === 'number' && Number.isFinite(pt[2]))) {
+          coordsZ = ring.slice(0, coords.length).map((pt) => (typeof pt[2] === 'number' && Number.isFinite(pt[2]) ? pt[2] : null));
+          altitudeM = coordsZ.find((z) => z !== null) ?? null;
+        }
+        lat = coords.reduce((s, c) => s + c[0], 0) / coords.length;
+        lon = coords.reduce((s, c) => s + c[1], 0) / coords.length;
+        geometryType = 'Polygon';
       } else {
         continue;
       }
@@ -634,9 +758,12 @@ export function parseImportedEntities(
         sd: String(p.SD || p.sd || ''),
         parentId,
         attachmentStatus,
+        ...(geometryType ? { geometryType } : {}),
         lat,
         lon,
+        ...(altitudeM !== null ? { altitudeM } : {}),
         ...(coords ? { coords } : {}),
+        ...(coordsZ ? { coordsZ } : {}),
         precisionGps: Number(p.PRECISION_GPS ?? p.precisionGps ?? 2.0),
         gnssMeta: { precisionM: Number(p.PRECISION_GPS ?? p.precisionGps ?? 2.0), source: 'GEOLOCATION' },
         photoId: null,

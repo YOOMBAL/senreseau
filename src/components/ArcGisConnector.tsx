@@ -13,6 +13,8 @@ import {
 } from 'lucide-react';
 import { apiClient } from '../api/client';
 import { buildArcGisAuthorizeUrl, generatePkcePair, type ArcGisServiceSummary } from '../arcgis/restClient';
+import { exportWorkspaceWorkbookXlsx } from '../domain/officeExports';
+import { getEntityPhotoIds } from '../domain/utilityNetwork';
 import { DELEGATIONS, OBJECT_TYPES } from '../domain/constants';
 import {
   buildEsriJsonFeatures,
@@ -241,28 +243,30 @@ export function ArcGisConnector({
 
           if (includeAttachments) {
             for (const { entity, oid } of paired) {
-              if (!oid || !entity.photoId) continue;
-              const ph = workspace.photos[entity.photoId];
-              if (!ph) continue;
-              let b64 = '';
-              if (ph.dataUrl) b64 = dataUrlToBase64(ph.dataUrl);
-              else if (ph.blobStored) {
-                const blob = await getPhotoBlob(ph.id).catch(() => null);
-                if (blob) b64 = await blobToBase64(blob);
-              }
-              if (!b64) continue;
-              try {
-                await apiClient.arcgisProxy(session.token, 'attachment', {
-                  ...base,
-                  layerId: t.layerId,
-                  objectId: oid,
-                  fileName: ph.fileName,
-                  mimeType: ph.mimeType || 'image/jpeg',
-                  dataBase64: b64,
-                });
-                totalAtts += 1;
-              } catch {
-                // Poursuivre le lot si une pièce jointe échoue
+              if (!oid) continue;
+              for (const pid of getEntityPhotoIds(entity)) {
+                const ph = workspace.photos[pid];
+                if (!ph) continue;
+                let b64 = '';
+                if (ph.dataUrl) b64 = dataUrlToBase64(ph.dataUrl);
+                else if (ph.blobStored) {
+                  const blob = await getPhotoBlob(ph.id).catch(() => null);
+                  if (blob) b64 = await blobToBase64(blob);
+                }
+                if (!b64) continue;
+                try {
+                  await apiClient.arcgisProxy(session.token, 'attachment', {
+                    ...base,
+                    layerId: t.layerId,
+                    objectId: oid,
+                    fileName: ph.fileName,
+                    mimeType: ph.mimeType || 'image/jpeg',
+                    dataBase64: b64,
+                  });
+                  totalAtts += 1;
+                } catch {
+                  // Poursuivre le lot si une pièce jointe échoue
+                }
               }
             }
           }
@@ -553,6 +557,23 @@ export function ArcGisConnector({
               className="py-2 px-3 rounded-lg bg-slate-700 text-white font-bold disabled:opacity-40 flex items-center justify-center gap-1.5"
             >
               <FileSpreadsheet className="w-4 h-4" /> Manifeste photos
+            </button>
+            <button
+              type="button"
+              disabled={!canExport}
+              onClick={async () => {
+                try {
+                  const scoped = { ...workspace, entities: getExportEntities() };
+                  const out = await exportWorkspaceWorkbookXlsx(scoped);
+                  downloadBlob(out.filename, new Blob([out.bytes.buffer.slice(out.bytes.byteOffset, out.bytes.byteOffset + out.bytes.byteLength) as ArrayBuffer], { type: out.mime }));
+                  onToast('Classeur Excel natif (.xlsx) exporté.', 'success');
+                } catch (e) {
+                  onToast(`Erreur XLSX : ${(e as Error).message}`, 'error');
+                }
+              }}
+              className="py-2 px-3 rounded-lg bg-emerald-700 text-white font-bold disabled:opacity-40 flex items-center justify-center gap-1.5"
+            >
+              <FileSpreadsheet className="w-4 h-4" /> Classeur Excel (.xlsx)
             </button>
             <button
               type="button"

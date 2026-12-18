@@ -79,6 +79,11 @@ export type EntityAttrs = Record<string, unknown> & {
   longueurAjusteeM?: number;
   observation?: string;
   anomalieSignalee?: boolean;
+  // Utility Network (terminaux & organes de coupure)
+  organeCoupure?: boolean;
+  etatOrgane?: 'FERME' | 'OUVERT';
+  terminalAmont?: string;
+  terminalAval?: string;
 };
 
 export interface GnssMetadata {
@@ -95,6 +100,12 @@ export interface GnssMetadata {
   timestampIso?: string;
 }
 
+export interface TerminalLink {
+  toId: string;
+  fromTerminal?: string;
+  toTerminal?: string;
+}
+
 export interface NetworkEntity {
   id: string;
   globalId: string; // UUIDv4 Esri ArcGIS compatible
@@ -106,12 +117,17 @@ export interface NetworkEntity {
   sd?: string;
   parentId: string | null;
   attachmentStatus: AttachmentStatus;
+  geometryType?: 'Point' | 'LineString' | 'Polygon';
   lat: number;
   lon: number;
-  coords?: [number, number][]; // [lat, lon] internal WGS84
+  altitudeM?: number | null; // Altitude Z (3D, mètres)
+  coords?: [number, number][]; // [lat, lon] internal WGS84 (LineString ou anneau Polygon)
+  coordsZ?: (number | null)[]; // Altitudes Z par sommet (3D)
   precisionGps: number;
   gnssMeta?: GnssMetadata;
-  photoId: string | null;
+  photoId: string | null; // Photo principale (rétro-compatible)
+  photoIds?: string[]; // Galerie multi-photos par objet
+  terminalLinks?: TerminalLink[]; // Connectivité Utility Network explicite
   createdAt: string;
   createdBy: string;
   updatedAt: string;
@@ -140,6 +156,8 @@ export interface FieldPhoto {
   arcgisAttachmentId?: number;
   lat?: number;
   lon?: number;
+  altitudeM?: number | null;
+  exifInjected?: boolean;
 }
 
 export interface AnomalyRecord {
@@ -233,7 +251,7 @@ export interface AuditLogEntry {
 
 export interface SyncQueueItem {
   id: string;
-  type: 'CREATE' | 'UPDATE' | 'DELETE' | 'ANOMALIE' | 'N1' | 'RECEPTION' | 'PHOTO' | 'HSE' | 'RISK';
+  type: 'CREATE' | 'UPDATE' | 'DELETE' | 'ANOMALIE' | 'N1' | 'RECEPTION' | 'PHOTO' | 'HSE' | 'RISK' | 'WORKFORCE' | 'CRM';
   target: string;
   summary: string;
   timestamp: string;
@@ -241,6 +259,43 @@ export interface SyncQueueItem {
   retries?: number;
   status?: 'PENDING' | 'SYNCED' | 'FAILED';
   lastError?: string;
+}
+
+export type WorkforceStatus = 'A_ASSIGNER' | 'ASSIGNE' | 'EN_COURS' | 'TERMINE' | 'BLOQUE' | 'ANNULE';
+
+export interface WorkforceAssignment {
+  id: string;
+  title: string;
+  posteId?: string | null;
+  delegation: DelegationCode;
+  sd?: string;
+  assignedTo: string; // username nominatif ou ''
+  equipeCode?: string;
+  priority: 'BASSE' | 'NORMALE' | 'HAUTE' | 'URGENTE';
+  status: WorkforceStatus;
+  dueDate?: string;
+  notes?: string;
+  lat?: number;
+  lon?: number;
+  createdAt: string;
+  createdBy: string;
+  updatedAt: string;
+  updatedBy: string;
+}
+
+export interface CrmSubscriberRecord {
+  id: string;
+  numeroCompteur: string;
+  policeAbonnement?: string;
+  codePdlCrm?: string;
+  delegation?: DelegationCode;
+  agence?: string;
+  quartier?: string;
+  typeCompteurCrm?: string;
+  puissanceSouscrite?: string;
+  statutCrm?: string;
+  importedAt: string;
+  importedBy: string;
 }
 
 export interface HseLogEntry {
@@ -424,6 +479,8 @@ export interface WorkspaceState {
   lastSyncAt: string | null;
   hse: HseState;
   hseLogs?: HseLogEntry[];
+  assignments?: WorkforceAssignment[];
+  crmRecords?: CrmSubscriberRecord[];
   n1Validations: Record<string, N1PosteValidation>; // Keyed by POSTE ID (and migrated cleanly)
   receptions: Record<string, PosteReceptionRecord>; // Keyed by POSTE ID
   risks: RiskItem[];

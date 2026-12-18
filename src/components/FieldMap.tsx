@@ -12,11 +12,13 @@ import {
   Magnet,
   Navigation,
   Satellite,
+  Edit3,
   Scissors,
   X,
 } from 'lucide-react';
 import { MAP_PRESETS, OBJECT_TYPE_MAP, SENEGAL_OUTLINE } from '../domain/constants';
 import { snapPointToEntities } from '../domain/engineering';
+import { computeCentroid, computePolygonAreaM2, getEntityGeometryType } from '../domain/utilityNetwork';
 import type { AnomalyRecord, NetworkEntity, ObjectTypeKey } from '../domain/types';
 import type { LiveGpsReading } from '../native/androidBridge';
 
@@ -48,12 +50,15 @@ export interface FieldMapProps {
   selectedEntityId: string | null;
   selectedDepartId: string | null;
   onSelectEntity: (id: string) => void;
-  captureMode: { type: ObjectTypeKey } | null;
+  captureMode: { type: ObjectTypeKey; geomOverride?: 'Polygon' } | null;
   draftCoords: [number, number][];
   onMapClick: (lat: number, lon: number, snappedToId?: string) => void;
   onFinishDraft: () => void;
   onCancelCapture: () => void;
   onSplitTroncon?: (tronconId: string, splitLat?: number, splitLon?: number) => void;
+  onUpdateEntityGeometry?: (entityId: string, coords: [number, number][], lat: number, lon: number) => void;
+  highlightedEntityIds?: Set<string>;
+  barrierEntityIds?: Set<string>;
   onOpenOfflineTiles: () => void;
   isOnline: boolean;
   sunlightMode: boolean;
@@ -129,7 +134,8 @@ function buildMapLibreStyle(
 export function FieldMap(props: FieldMapProps) {
   const {
     entities, anomalies, selectedEntityId, onSelectEntity, captureMode, draftCoords,
-    onMapClick, onFinishDraft, onCancelCapture, onSplitTroncon, onOpenOfflineTiles,
+    onMapClick, onFinishDraft, onCancelCapture, onSplitTroncon, onUpdateEntityGeometry,
+    highlightedEntityIds, barrierEntityIds, onOpenOfflineTiles,
     isOnline, mapViewRef, flyTarget, layoutTick, errorEntityIds, liveGps, pmtilesUrl,
   } = props;
 
@@ -137,14 +143,17 @@ export function FieldMap(props: FieldMapProps) {
   const mlMapRef = useRef<maplibregl.Map | null>(null);
   const lfMapRef = useRef<L.Map | null>(null);
   const lfLayerGroupRef = useRef<L.LayerGroup | null>(null);
+  const mlVertexMarkersRef = useRef<maplibregl.Marker[]>([]);
+  const lfVertexMarkersRef = useRef<L.Marker[]>([]);
   const [engine, setEngine] = useState<'maplibre' | 'leaflet'>(() => (detectWebGL() ? 'maplibre' : 'leaflet'));
   const [basemap, setBasemap] = useState<'plan' | 'satellite' | 'offline'>('plan');
   const [presetId, setPresetId] = useState(() => mapViewRef.current?.presetId || 'dakar_medina');
   const [snapEnabled, setSnapEnabled] = useState(true);
   const [gpsStreaming, setGpsStreaming] = useState(false);
   const [splitTargetId, setSplitTargetId] = useState<string | null>(null);
+  const [editingVerticesId, setEditingVerticesId] = useState<string | null>(null);
   const [showLayers, setShowLayers] = useState(false);
-  const [layerVis, setLayerVis] = useState({ lines: true, points: true, meters: true, anomalies: true });
+  const [layerVis, setLayerVis] = useState({ lines: true, points: true, meters: true, anomalies: true, polygons: true });
   const [zoom, setZoom] = useState(() => mapViewRef.current?.zoom || 16);
 
   const clickRef = useRef(onMapClick);
@@ -156,8 +165,9 @@ export function FieldMap(props: FieldMapProps) {
   entitiesRef.current = entities;
   snapRef.current = snapEnabled;
 
-  // GeoJSON préparés pour MapLibre (lignes, points, compteurs clusterisés, brouillon, GPS, anomalies)
+  // GeoJSON préparés pour MapLibre (lignes, polygones, points, compteurs clusterisés, brouillon, GPS, anomalies)
   const geoData = useMemo(() => {
+    const polygonFeatures: GeoJSON.Feature[] = [];
     const lineFeatures: GeoJSON.Feature[] = [];
     const pointFeatures: GeoJSON.Feature[] = [];
     const meterFeatures: GeoJSON.Feature[] = [];
@@ -167,7 +177,26 @@ export function FieldMap(props: FieldMapProps) {
       if (!def) continue;
       const isErr = errorEntityIds.has(e.id);
       const isSel = e.id === selectedEntityId;
-      if (def.geom === 'LineString' && Array.isArray(e.coords) && e.coords.length >= 2) {
+      const isTraced = Boolean(highlightedEntityIds?.has(e.id));
+      const isBarrier = Boolean(barrierEntityIds?.has(e.id));
+      const gType = getEntityGeometryType(e);
+      if (gType === 'Polygon' && Array.isArray(e.coords) && e.coords.length >= 3) {
+        if (!layerVis.polygons) continue;
+        const ring = e.coords.map(([lat, lon]) => [lon, lat]);
+        if (ring[0][0] !== ring[ring.length - 1][0] || ring[0][1] !== ring[ring.length - 1][1]) ring.push(ring[0]);
+        polygonFeatures.push({
+          type: 'Feature',
+          id: e.id,
+          geometry: { type: 'Polygon', coordinates: [ring] },
+          properties: {
+            id: e.id,
+            code: e.code,
+            type: e.type,
+            color: isBarrier ? '#ef4444' : isSel ? '#facc15' : isTraced ? '#06b6d4' : def.color,
+            fillOpacity: isSel ? 0.35 : 0.18,
+          },
+        });
+      } else if (def.geom === 'LineString' && Array.isArray(e.coords) && e.coords.length >= 2) {
         if (!layerVis.lines) continue;
         lineFeatures.push({
           type: 'Feature',
@@ -177,8 +206,8 @@ export function FieldMap(props: FieldMapProps) {
             id: e.id,
             code: e.code,
             type: e.type,
-            color: isSel ? '#facc15' : (e.attrs?.color as string) || def.color,
-            width: isSel ? 6 : e.type === 'BRANCHEMENT' ? 2 : 3.5,
+            color: isBarrier ? '#ef4444' : isSel ? '#facc15' : isTraced ? '#06b6d4' : (e.attrs?.color as string) || def.color,
+            width: isSel ? 6 : isTraced ? 5 : e.type === 'BRANCHEMENT' ? 2 : 3.5,
             dashed: e.attrs?.modePose === 'souterrain' ? 1 : 0,
           },
         });
@@ -192,8 +221,8 @@ export function FieldMap(props: FieldMapProps) {
             id: e.id,
             code: e.code,
             label: e.label,
-            color: isErr ? '#dc2626' : e.attrs?.niveauTension === 'HTA' ? '#7c3aed' : '#059669',
-            selected: isSel ? 1 : 0,
+            color: isErr || isBarrier ? '#dc2626' : isTraced ? '#06b6d4' : e.attrs?.niveauTension === 'HTA' ? '#7c3aed' : '#059669',
+            selected: isSel || isTraced ? 1 : 0,
             toConfirm: e.attachmentStatus === 'A_CONFIRMER' ? 1 : 0,
           },
         });
@@ -208,9 +237,9 @@ export function FieldMap(props: FieldMapProps) {
             code: e.code,
             type: e.type,
             label: e.label,
-            color: isErr ? '#dc2626' : def.color,
-            radius: e.type === 'POSTE_HTA_BT' ? 10 : isSel ? 9 : 6,
-            selected: isSel ? 1 : 0,
+            color: isErr || isBarrier ? '#dc2626' : isTraced ? '#06b6d4' : def.color,
+            radius: e.type === 'POSTE_HTA_BT' ? 10 : isSel || isTraced ? 9 : 6,
+            selected: isSel || isTraced ? 1 : 0,
           },
         });
       }
@@ -234,6 +263,9 @@ export function FieldMap(props: FieldMapProps) {
     const draftFeatures: GeoJSON.Feature[] = [];
     if (draftCoords.length === 1) {
       draftFeatures.push({ type: 'Feature', geometry: { type: 'Point', coordinates: [draftCoords[0][1], draftCoords[0][0]] }, properties: {} });
+    } else if (draftCoords.length >= 3 && captureMode?.geomOverride === 'Polygon') {
+      const ring = [...draftCoords.map(([la, lo]) => [lo, la]), [draftCoords[0][1], draftCoords[0][0]]];
+      draftFeatures.push({ type: 'Feature', geometry: { type: 'Polygon', coordinates: [ring] }, properties: {} });
     } else if (draftCoords.length >= 2) {
       draftFeatures.push({ type: 'Feature', geometry: { type: 'LineString', coordinates: draftCoords.map(([la, lo]) => [lo, la]) }, properties: {} });
     }
@@ -243,6 +275,7 @@ export function FieldMap(props: FieldMapProps) {
       : [];
 
     return {
+      polygons: { type: 'FeatureCollection' as const, features: polygonFeatures },
       lines: { type: 'FeatureCollection' as const, features: lineFeatures },
       points: { type: 'FeatureCollection' as const, features: pointFeatures },
       meters: { type: 'FeatureCollection' as const, features: meterFeatures },
@@ -250,7 +283,7 @@ export function FieldMap(props: FieldMapProps) {
       draft: { type: 'FeatureCollection' as const, features: draftFeatures },
       gps: { type: 'FeatureCollection' as const, features: gpsFeatures },
     };
-  }, [entities, anomalies, selectedEntityId, errorEntityIds, layerVis, draftCoords, liveGps]);
+  }, [entities, anomalies, selectedEntityId, errorEntityIds, highlightedEntityIds, barrierEntityIds, layerVis, draftCoords, captureMode, liveGps]);
 
   const geoDataRef = useRef(geoData);
   geoDataRef.current = geoData;
@@ -294,6 +327,7 @@ export function FieldMap(props: FieldMapProps) {
     const attachDataLayers = () => {
       const d = geoDataRef.current;
       if (!map.getSource('rgcs-lines')) {
+        map.addSource('rgcs-polygons', { type: 'geojson', data: d.polygons });
         map.addSource('rgcs-lines', { type: 'geojson', data: d.lines });
         map.addSource('rgcs-points', { type: 'geojson', data: d.points });
         map.addSource('rgcs-meters', { type: 'geojson', data: d.meters, cluster: true, clusterMaxZoom: 15, clusterRadius: 42 });
@@ -301,6 +335,18 @@ export function FieldMap(props: FieldMapProps) {
         map.addSource('rgcs-draft', { type: 'geojson', data: d.draft });
         map.addSource('rgcs-gps', { type: 'geojson', data: d.gps });
 
+        map.addLayer({
+          id: 'polygons-fill',
+          type: 'fill',
+          source: 'rgcs-polygons',
+          paint: { 'fill-color': ['get', 'color'], 'fill-opacity': ['get', 'fillOpacity'] },
+        });
+        map.addLayer({
+          id: 'polygons-outline',
+          type: 'line',
+          source: 'rgcs-polygons',
+          paint: { 'line-color': ['get', 'color'], 'line-width': 2.5 },
+        });
         map.addLayer({
           id: 'lines-layer',
           type: 'line',
@@ -398,7 +444,7 @@ export function FieldMap(props: FieldMapProps) {
           }
         }
 
-        for (const lid of ['points-layer', 'meters-unclustered', 'meters-clusters', 'lines-layer', 'lines-layer-dashed']) {
+        for (const lid of ['points-layer', 'meters-unclustered', 'meters-clusters', 'lines-layer', 'lines-layer-dashed', 'polygons-fill']) {
           map.on('mouseenter', lid, () => { map.getCanvas().style.cursor = 'pointer'; });
           map.on('mouseleave', lid, () => { map.getCanvas().style.cursor = ''; });
         }
@@ -440,6 +486,7 @@ export function FieldMap(props: FieldMapProps) {
       const src = map.getSource(id) as maplibregl.GeoJSONSource | undefined;
       if (src) src.setData(data);
     };
+    set('rgcs-polygons', geoData.polygons);
     set('rgcs-lines', geoData.lines);
     set('rgcs-points', geoData.points);
     set('rgcs-meters', geoData.meters);
@@ -482,7 +529,7 @@ export function FieldMap(props: FieldMapProps) {
           }
         }
       }
-      const interactive = ['points-layer', 'meters-unclustered', 'lines-layer', 'lines-layer-dashed'].filter((id) => map.getLayer(id));
+      const interactive = ['points-layer', 'meters-unclustered', 'lines-layer', 'lines-layer-dashed', 'polygons-fill'].filter((id) => map.getLayer(id));
       if (interactive.length) {
         const feats = map.queryRenderedFeatures(ev.point, { layers: interactive });
         if (feats.length && feats[0].properties?.id) {
@@ -534,8 +581,22 @@ export function FieldMap(props: FieldMapProps) {
     for (const e of entities) {
       const def = OBJECT_TYPE_MAP[e.type];
       if (!def) continue;
-      if (def.geom === 'LineString' && Array.isArray(e.coords) && e.coords.length >= 2) {
-        L.polyline(e.coords, { color: e.id === selectedEntityId ? '#facc15' : (e.attrs?.color as string) || def.color, weight: 3 })
+      const gType = getEntityGeometryType(e);
+      const isTraced = Boolean(highlightedEntityIds?.has(e.id));
+      const isBarrier = Boolean(barrierEntityIds?.has(e.id));
+      if (gType === 'Polygon' && Array.isArray(e.coords) && e.coords.length >= 3) {
+        L.polygon(e.coords, {
+          color: isBarrier ? '#ef4444' : e.id === selectedEntityId ? '#facc15' : isTraced ? '#06b6d4' : def.color,
+          weight: 2.5,
+          fillOpacity: e.id === selectedEntityId ? 0.32 : 0.18,
+        })
+          .on('click', () => !captureRef.current && selectRef.current(e.id))
+          .addTo(grp);
+      } else if (def.geom === 'LineString' && Array.isArray(e.coords) && e.coords.length >= 2) {
+        L.polyline(e.coords, {
+          color: isBarrier ? '#ef4444' : e.id === selectedEntityId ? '#facc15' : isTraced ? '#06b6d4' : (e.attrs?.color as string) || def.color,
+          weight: isTraced || e.id === selectedEntityId ? 4.5 : 3,
+        })
           .on('click', () => !captureRef.current && selectRef.current(e.id))
           .addTo(grp);
       } else {
@@ -543,14 +604,84 @@ export function FieldMap(props: FieldMapProps) {
           radius: e.type === 'POSTE_HTA_BT' ? 8 : 5,
           color: '#fff',
           weight: 1.5,
-          fillColor: errorEntityIds.has(e.id) ? '#dc2626' : def.color,
+          fillColor: errorEntityIds.has(e.id) || isBarrier ? '#dc2626' : isTraced ? '#06b6d4' : def.color,
           fillOpacity: 0.95,
         })
           .on('click', () => !captureRef.current && selectRef.current(e.id))
           .addTo(grp);
       }
     }
-  }, [entities, selectedEntityId, errorEntityIds, engine]);
+  }, [entities, selectedEntityId, errorEntityIds, highlightedEntityIds, barrierEntityIds, engine]);
+
+  // Édition de sommets (poignées déplaçables + clic droit pour supprimer) — MapLibre & Leaflet
+  const updateGeomRef = useRef(onUpdateEntityGeometry);
+  updateGeomRef.current = onUpdateEntityGeometry;
+  useEffect(() => {
+    mlVertexMarkersRef.current.forEach((m) => m.remove());
+    mlVertexMarkersRef.current = [];
+    lfVertexMarkersRef.current.forEach((m) => m.remove());
+    lfVertexMarkersRef.current = [];
+
+    if (!editingVerticesId || editingVerticesId !== selectedEntityId || !updateGeomRef.current) return;
+    const target = entities.find((e) => e.id === editingVerticesId);
+    if (!target || !Array.isArray(target.coords) || target.coords.length < 2) return;
+    const isPoly = getEntityGeometryType(target) === 'Polygon';
+    const minPts = isPoly ? 3 : 2;
+    const coords = target.coords.slice();
+
+    const commit = (next: [number, number][]) => {
+      const [cLat, cLon] = computeCentroid(next);
+      updateGeomRef.current?.(target.id, next, cLat, cLon);
+    };
+
+    if (engine === 'maplibre' && mlMapRef.current) {
+      coords.forEach(([lat, lon], idx) => {
+        const el = document.createElement('div');
+        el.className = 'w-3.5 h-3.5 rounded-full bg-amber-400 border-2 border-slate-900 shadow cursor-move';
+        el.title = `Sommet ${idx + 1} — glisser pour déplacer, double-clic pour supprimer`;
+        el.addEventListener('dblclick', (ev) => {
+          ev.stopPropagation();
+          if (coords.length > minPts) commit(coords.filter((_, k) => k !== idx));
+        });
+        const marker = new maplibregl.Marker({ element: el, draggable: true })
+          .setLngLat([lon, lat])
+          .addTo(mlMapRef.current!);
+        marker.on('dragend', () => {
+          const p = marker.getLngLat();
+          const next = coords.slice();
+          next[idx] = [Number(p.lat.toFixed(6)), Number(p.lng.toFixed(6))];
+          commit(next);
+        });
+        mlVertexMarkersRef.current.push(marker);
+      });
+    } else if (engine === 'leaflet' && lfMapRef.current) {
+      coords.forEach(([lat, lon], idx) => {
+        const icon = L.divIcon({
+          className: '',
+          html: '<div style="width:12px;height:12px;border-radius:9999px;background:#fbbf24;border:2px solid #0f172a;cursor:move;"></div>',
+          iconSize: [12, 12],
+          iconAnchor: [6, 6],
+        });
+        const marker = L.marker([lat, lon], { draggable: true, icon }).addTo(lfMapRef.current!);
+        marker.on('dragend', () => {
+          const p = marker.getLatLng();
+          const next = coords.slice();
+          next[idx] = [Number(p.lat.toFixed(6)), Number(p.lng.toFixed(6))];
+          commit(next);
+        });
+        marker.on('dblclick', () => {
+          if (coords.length > minPts) commit(coords.filter((_, k) => k !== idx));
+        });
+        lfVertexMarkersRef.current.push(marker);
+      });
+    }
+    return () => {
+      mlVertexMarkersRef.current.forEach((m) => m.remove());
+      mlVertexMarkersRef.current = [];
+      lfVertexMarkersRef.current.forEach((m) => m.remove());
+      lfVertexMarkersRef.current = [];
+    };
+  }, [editingVerticesId, selectedEntityId, entities, engine]);
 
   // FlyTo + layout resize
   useEffect(() => {
@@ -568,7 +699,7 @@ export function FieldMap(props: FieldMapProps) {
   useEffect(() => {
     if (!gpsStreaming || !captureMode || !liveGps) return;
     const def = OBJECT_TYPE_MAP[captureMode.type];
-    if (def.geom === 'LineString') {
+    if (def.geom === 'LineString' || captureMode.geomOverride === 'Polygon') {
       clickRef.current(liveGps.lat, liveGps.lon);
     }
   }, [gpsStreaming, liveGps?.timestampIso, captureMode]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -645,6 +776,17 @@ export function FieldMap(props: FieldMapProps) {
           <DownloadCloud className="w-3.5 h-3.5 text-emerald-600" /> Tuiles / NMEA
         </button>
 
+        {selectedEntity && Array.isArray(selectedEntity.coords) && selectedEntity.coords.length >= 2 && onUpdateEntityGeometry && (
+          <button
+            type="button"
+            onClick={() => setEditingVerticesId((cur) => (cur === selectedEntity.id ? null : selectedEntity.id))}
+            className={`px-2.5 py-1.5 rounded-lg text-white shadow text-xs font-bold flex items-center gap-1 ${editingVerticesId === selectedEntity.id ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-indigo-600 hover:bg-indigo-700'}`}
+            title="Déplacer ou supprimer (double-clic) les sommets de la géométrie"
+          >
+            <Edit3 className="w-3.5 h-3.5" /> {editingVerticesId === selectedEntity.id ? 'Terminer sommets' : 'Éditer sommets'}
+          </button>
+        )}
+
         {selectedEntity?.type === 'TRONCON_BT' && onSplitTroncon && (
           <button
             type="button"
@@ -675,6 +817,7 @@ export function FieldMap(props: FieldMapProps) {
         <div className="absolute top-14 left-3 z-20 bg-white rounded-xl border border-slate-300 shadow-lg p-3 space-y-1.5 text-xs w-52">
           <div className="font-extrabold text-slate-800 mb-1">Couches visibles ({engine === 'maplibre' ? 'MapLibre WebGL' : 'Leaflet 2D'})</div>
           {([
+            ['polygons', 'Emprises / Polygones'],
             ['lines', 'Tronçons & branchements'],
             ['points', 'Postes / Supports / Annexes'],
             ['meters', 'Compteurs (clusterisés)'],
@@ -692,38 +835,44 @@ export function FieldMap(props: FieldMapProps) {
       )}
 
       {/* Bandeau capture active */}
-      {captureMode && (
-        <div className="absolute bottom-8 left-1/2 -translate-x-1/2 z-20 bg-slate-900 text-white rounded-2xl shadow-2xl px-4 py-2.5 flex items-center gap-3 border border-slate-700">
-          <span className="text-xs font-bold">
-            Pose : <span className="text-emerald-400">{OBJECT_TYPE_MAP[captureMode.type].label}</span>
-            {OBJECT_TYPE_MAP[captureMode.type].geom === 'LineString'
-              ? ` (${draftCoords.length} sommet(s) — cliquez sur la carte)`
-              : ' — cliquez sur la carte'}
-          </span>
-          {OBJECT_TYPE_MAP[captureMode.type].geom === 'LineString' && (
-            <>
-              <button
-                type="button"
-                onClick={() => setGpsStreaming((s) => !s)}
-                className={`px-2 py-1 rounded text-[11px] font-bold flex items-center gap-1 ${gpsStreaming ? 'bg-blue-500' : 'bg-slate-700'}`}
-              >
-                <Navigation className="w-3 h-3" /> {gpsStreaming ? 'GPS ON' : 'GPS trace'}
-              </button>
-              <button
-                type="button"
-                disabled={draftCoords.length < 2}
-                onClick={onFinishDraft}
-                className="px-2.5 py-1 rounded-lg bg-emerald-600 disabled:opacity-40 text-xs font-bold flex items-center gap-1"
-              >
-                <Check className="w-3.5 h-3.5" /> Terminer
-              </button>
-            </>
-          )}
-          <button type="button" onClick={onCancelCapture} className="px-2 py-1 rounded-lg bg-red-600 text-xs font-bold flex items-center gap-1">
-            <X className="w-3.5 h-3.5" /> Annuler
-          </button>
-        </div>
-      )}
+      {captureMode && (() => {
+        const isPoly = captureMode.geomOverride === 'Polygon';
+        const isMulti = isPoly || OBJECT_TYPE_MAP[captureMode.type].geom === 'LineString';
+        const minPts = isPoly ? 3 : 2;
+        const areaTxt = isPoly && draftCoords.length >= 3 ? ` · ~${Math.round(computePolygonAreaM2(draftCoords))} m²` : '';
+        return (
+          <div className="absolute bottom-8 left-1/2 -translate-x-1/2 z-20 bg-slate-900 text-white rounded-2xl shadow-2xl px-4 py-2.5 flex items-center gap-3 border border-slate-700">
+            <span className="text-xs font-bold">
+              {isPoly ? 'Emprise polygone' : 'Pose'} : <span className="text-emerald-400">{OBJECT_TYPE_MAP[captureMode.type].label}</span>
+              {isMulti
+                ? ` (${draftCoords.length} sommet(s)${areaTxt} — cliquez sur la carte)`
+                : ' — cliquez sur la carte'}
+            </span>
+            {isMulti && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setGpsStreaming((s) => !s)}
+                  className={`px-2 py-1 rounded text-[11px] font-bold flex items-center gap-1 ${gpsStreaming ? 'bg-blue-500' : 'bg-slate-700'}`}
+                >
+                  <Navigation className="w-3 h-3" /> {gpsStreaming ? 'GPS ON' : 'GPS trace'}
+                </button>
+                <button
+                  type="button"
+                  disabled={draftCoords.length < minPts}
+                  onClick={onFinishDraft}
+                  className="px-2.5 py-1 rounded-lg bg-emerald-600 disabled:opacity-40 text-xs font-bold flex items-center gap-1"
+                >
+                  <Check className="w-3.5 h-3.5" /> Terminer
+                </button>
+              </>
+            )}
+            <button type="button" onClick={onCancelCapture} className="px-2 py-1 rounded-lg bg-red-600 text-xs font-bold flex items-center gap-1">
+              <X className="w-3.5 h-3.5" /> Annuler
+            </button>
+          </div>
+        );
+      })()}
     </div>
   );
 }
