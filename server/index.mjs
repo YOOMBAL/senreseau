@@ -84,6 +84,64 @@ function sendJsonWithReq(res, data, status = 200, req = null) {
   res.end(payload);
 }
 
+const CHARTER_EXEMPT_PATHS = new Set([
+  '/api/auth/me',
+  '/api/auth/charter',
+  '/api/auth/logout',
+  '/api/mdm/status',
+  '/api/mdm/ack-wipe',
+]);
+
+function isWithinDelegation(user, delegation) {
+  if (!user || user.delegation === 'ALL') return true;
+  if (!delegation) return true;
+  return String(delegation) === String(user.delegation);
+}
+
+function resolveExportDelegation(user, requested) {
+  const reqDel = requested || 'ALL';
+  if (user.delegation === 'ALL') return { ok: true, delegation: reqDel };
+  if (reqDel !== 'ALL' && reqDel !== user.delegation) {
+    return { ok: false, error: `Export hors périmètre de délégation (${user.delegation} uniquement).` };
+  }
+  return { ok: true, delegation: user.delegation };
+}
+
+function canWriteReception(user, record, action = '') {
+  const status = String(record?.status || '');
+  const act = String(action || '');
+  const isN3Action =
+    ['ACCEPTE', 'ACCEPTE_AVEC_RESERVES', 'REJETE', 'REJETE_N3'].includes(status) ||
+    Boolean(record?.ouvertLot1) ||
+    ['N3_DECISION', 'OPEN_LOT1', 'SAMPLE_N3'].includes(act);
+  if (isN3Action) return hasAnyRole(user, N3_ROLES);
+  return hasAnyRole(user, [...N1_ROLES, ...N3_ROLES]);
+}
+
+function mergeRecordsById(existing, incoming) {
+  const map = new Map();
+  for (const item of Array.isArray(existing) ? existing : []) {
+    if (item && item.id) map.set(String(item.id), item);
+  }
+  const rejected = [];
+  for (const item of Array.isArray(incoming) ? incoming : []) {
+    if (!item || !item.id) continue;
+    const phoneField = findPhoneInObject(item);
+    if (phoneField) {
+      rejected.push({ id: String(item.id), reason: `Numéro de téléphone interdit détecté (${phoneField}).` });
+      continue;
+    }
+    const key = String(item.id);
+    const cur = map.get(key);
+    const curTs = String(cur?.updatedAt || cur?.createdAt || cur?.timestamp || cur?.validatedAt || '');
+    const inTs = String(item.updatedAt || item.createdAt || item.timestamp || item.validatedAt || '');
+    if (!cur || !curTs || inTs >= curTs) {
+      map.set(key, item);
+    }
+  }
+  return { merged: Array.from(map.values()), rejected };
+}
+
 export function createApiServer(opts = {}) {
   assertProductionAuthConfig();
   const dataDir = opts.dataDir || path.join(__dirname, 'data');
@@ -204,6 +262,9 @@ export function createApiServer(opts = {}) {
       // --- AUTHENTICATED ---
       const user = authenticate(req);
       if (!user) return sendJson(res, { error: 'Authentification nominative requise.' }, 401);
+      if (!user.charterAccepted && !CHARTER_EXEMPT_PATHS.has(pathname)) {
+        return sendJson(res, { error: 'Signature préalable de la charte de confidentialité CDP requise (§6.4).' }, 403);
+      }
 
       if (pathname === '/api/auth/me' && req.method === 'GET') {
         return sendJson(res, {
@@ -289,69 +350,211 @@ export function createApiServer(opts = {}) {
 
       // Workspace snapshot pull
       if (pathname === '/api/workspace' && req.method === 'GET') {
+        const entities = db.listEntities({ delegation: user.delegation });
+        const posteIds = new Set(entities.filter((e) => e.type === 'POSTE_HTA_BT').map((e) => e.id));
+        const allN1 = db.getN1Validations();
+        const allRec = db.getReceptions();
+        const scopedN1 = user.delegation === 'ALL'
+          ? allN1
+          : Object.fromEntries(Object.entries(allN1).filter(([k, v]) => posteIds.has(k) || isWithinDelegation(user, v?.delegation)));
+        const scopedRec = user.delegation === 'ALL'
+          ? allRec
+          : Object.fromEntries(Object.entries(allRec).filter(([k, v]) => posteIds.has(k) || isWithinDelegation(user, v?.delegation)));
+        const allHse = db.getKv('hseLogs', []);
+        const scopedHse = user.delegation === 'ALL'
+          ? allHse
+          : allHse.filter((h) => isWithinDelegation(user, h?.delegation));
+        const allPhotos = db.listPhotosMeta();
+        const usedPhotoIds = new Set(entities.map((e) => e.photoId).filter(Boolean));
+        const scopedPhotos = user.delegation === 'ALL'
+          ? allPhotos
+          : Object.fromEntries(Object.entries(allPhotos).filter(([id, m]) => usedPhotoIds.has(id) || m?.capturedBy === user.username));
+        const entityIds = new Set(entities.map((e) => e.id));
+        const allAnomalies = db.getKv('anomalies', []);
+        const allReserves = db.getKv('reserves', []);
+        const allRisks = db.getKv('risks', []);
+        const scopedAnomalies = user.delegation === 'ALL'
+          ? allAnomalies
+          : allAnomalies.filter((a) => (a?.delegation ? isWithinDelegation(user, a.delegation) : !a?.entityId || entityIds.has(a.entityId)));
+        const scopedReserves = user.delegation === 'ALL'
+          ? allReserves
+          : allReserves.filter((r) => (r?.delegation ? isWithinDelegation(user, r.delegation) : !r?.posteId || posteIds.has(r.posteId)));
+        const scopedRisks = user.delegation === 'ALL'
+          ? allRisks
+          : allRisks.filter((r) => !r?.delegation || r.delegation === 'National' || isWithinDelegation(user, r.delegation));
         return sendJson(res, {
-          entities: db.listEntities({ delegation: user.delegation }),
-          photos: db.listPhotosMeta(),
-          anomalies: db.getKv('anomalies', []),
-          reserves: db.getKv('reserves', []),
-          risks: db.getKv('risks', []),
-          n1Validations: db.getN1Validations(),
-          receptions: db.getReceptions(),
+          entities,
+          photos: scopedPhotos,
+          anomalies: scopedAnomalies,
+          reserves: scopedReserves,
+          risks: scopedRisks,
+          hseLogs: scopedHse,
+          n1Validations: scopedN1,
+          receptions: scopedRec,
           qualityConfig: db.getKv('qualityConfig', null),
           serverTime: new Date().toISOString(),
         });
       }
 
-      // Sync batch push (delta entities + server-side CDP phone ban + global serial check)
+      // Sync batch push (delta entities + CDP phone ban + délégation + unicité série + version optimiste + merge KV)
       if (pathname === '/api/sync/push' && req.method === 'POST') {
         const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
         const upserts = Array.isArray(body.entities) ? body.entities : [];
         const deletes = Array.isArray(body.deleteIds) ? body.deleteIds : [];
         const conflicts = [];
         const rejected = [];
+        const versions = {};
         let accepted = 0;
+        let deleted = 0;
 
         for (const e of upserts) {
+          if (!e || !e.id) continue;
           const phoneField = findPhoneInObject(e);
           if (phoneField) {
             rejected.push({ id: e.id, reason: `Numéro de téléphone interdit détecté (${phoneField}).` });
             continue;
           }
+          const existing = db.getEntity(e.id);
+          const targetDelegation = e.delegation || existing?.delegation || user.delegation;
+          if (!isWithinDelegation(user, targetDelegation) || (existing && !isWithinDelegation(user, existing.delegation))) {
+            rejected.push({ id: e.id, reason: `Hors périmètre de délégation (${user.delegation} uniquement).` });
+            continue;
+          }
+          if (existing && typeof e.version === 'number' && e.version < existing.version) {
+            conflicts.push({
+              id: e.id,
+              kind: 'VERSION',
+              clientVersion: e.version,
+              serverVersion: existing.version,
+              delegation: existing.delegation,
+              reason: `Version locale obsolète (v${e.version} < serveur v${existing.version}).`,
+            });
+            continue;
+          }
           if (e.type === 'COMPTEUR' && e.attrs?.numeroSerie) {
             const c = db.checkSerialConflict(e.attrs.numeroSerie, e.id);
-            if (c) conflicts.push({ id: e.id, serial: e.attrs.numeroSerie, existingEntityId: c.entity_id, delegation: c.delegation });
+            if (c) {
+              conflicts.push({
+                id: e.id,
+                kind: 'SERIAL',
+                serial: e.attrs.numeroSerie,
+                existingEntityId: c.entity_id,
+                delegation: c.delegation,
+                reason: `Numéro de compteur ${e.attrs.numeroSerie} déjà attribué à ${c.entity_id} (${c.delegation}).`,
+              });
+              continue;
+            }
           }
-          db.upsertEntity(e, user.username);
+          const nextVersion = db.upsertEntity(
+            user.delegation === 'ALL' ? e : { ...e, delegation: user.delegation },
+            user.username
+          );
+          versions[e.id] = nextVersion;
           accepted += 1;
         }
         for (const id of deletes) {
-          db.deleteEntity(id);
+          const existing = db.getEntity(id);
+          if (existing && !isWithinDelegation(user, existing.delegation)) {
+            rejected.push({ id, reason: `Suppression refusée hors délégation (${user.delegation} uniquement).` });
+            continue;
+          }
+          if (existing && existing.type === 'POSTE_HTA_BT' && !hasAnyRole(user, ['ADMIN_SIG'])) {
+            const rec = db.getReception(existing.id);
+            if (rec && (rec.status === 'ACCEPTE' || rec.ouvertLot1)) {
+              rejected.push({ id, reason: 'Suppression interdite sur un poste déjà accepté N3 ou ouvert Lot 1.' });
+              continue;
+            }
+          }
+          if (existing) {
+            db.deleteEntity(id);
+            deleted += 1;
+          }
         }
-        if (Array.isArray(body.anomalies)) db.setKv('anomalies', body.anomalies);
-        if (Array.isArray(body.reserves)) db.setKv('reserves', body.reserves);
-        if (Array.isArray(body.risks)) db.setKv('risks', body.risks);
+        if (Array.isArray(body.anomalies)) {
+          const m = mergeRecordsById(db.getKv('anomalies', []), body.anomalies);
+          db.setKv('anomalies', m.merged);
+          rejected.push(...m.rejected);
+        }
+        if (Array.isArray(body.reserves)) {
+          const m = mergeRecordsById(db.getKv('reserves', []), body.reserves);
+          db.setKv('reserves', m.merged);
+          rejected.push(...m.rejected);
+        }
+        if (Array.isArray(body.risks)) {
+          const m = mergeRecordsById(db.getKv('risks', []), body.risks);
+          db.setKv('risks', m.merged);
+          rejected.push(...m.rejected);
+        }
+        if (body.hse && typeof body.hse === 'object' && body.hse.validated) {
+          const phoneField = findPhoneInObject(body.hse);
+          if (phoneField) {
+            rejected.push({ id: 'HSE', reason: `Numéro de téléphone interdit dans la fiche HSE (${phoneField}).` });
+          } else {
+            const day = String(body.hse.validatedAt || new Date().toISOString()).slice(0, 10);
+            const eq = String(body.hse.equipeCode || user.equipeCode || user.username).trim();
+            const entry = {
+              id: `HSE-${day}-${eq}-${user.username}`,
+              date: day,
+              username: user.username,
+              fullName: user.fullName,
+              delegation: user.delegation,
+              equipeCode: eq,
+              badgeRgcs: String(body.hse.badgeRgcs || ''),
+              monteurNom: String(body.hse.monteurNom || ''),
+              controleurSenelec: String(body.hse.controleurSenelec || ''),
+              validated: true,
+              validatedAt: body.hse.validatedAt || new Date().toISOString(),
+              checkedCount: Object.values(body.hse.checked || {}).filter(Boolean).length,
+              deviceId: body.deviceId || null,
+            };
+            const m = mergeRecordsById(db.getKv('hseLogs', []), [entry]);
+            db.setKv('hseLogs', m.merged);
+            db.appendAudit({
+              actor: user.username,
+              role: user.role,
+              action: 'HSE_SYNCED',
+              targetType: 'HSE',
+              targetId: entry.id,
+              summary: `Checklist HSE synchronisée (${eq}, ${day}).`,
+              deviceId: body.deviceId || null,
+            });
+          }
+        }
         if (body.receptions && typeof body.receptions === 'object') {
-          for (const [k, v] of Object.entries(body.receptions)) db.setReception(k, v);
+          for (const [k, v] of Object.entries(body.receptions)) {
+            if (!v || typeof v !== 'object') continue;
+            const posteDel = db.getEntity(k)?.delegation || v.delegation;
+            if (!canWriteReception(user, v, 'SYNC') || !isWithinDelegation(user, posteDel)) {
+              // Ignoré si le profil n'est pas habilité (ex. agent poussant un snapshot local)
+              continue;
+            }
+            db.setReception(k, v);
+          }
         }
         if (body.n1Validations && typeof body.n1Validations === 'object' && hasAnyRole(user, N1_ROLES)) {
-          for (const v of Object.values(body.n1Validations)) db.setN1Validation(v);
+          for (const v of Object.values(body.n1Validations)) {
+            if (!v || typeof v !== 'object') continue;
+            const posteDel = db.getEntity(v.posteId)?.delegation || v.delegation;
+            if (!isWithinDelegation(user, posteDel)) continue;
+            db.setN1Validation(v);
+          }
         }
         if (body.qualityConfig && typeof body.qualityConfig === 'object' && hasAnyRole(user, N1_ROLES)) {
           db.setKv('qualityConfig', body.qualityConfig);
         }
 
-        if (accepted > 0 || deletes.length > 0) {
+        if (accepted > 0 || deleted > 0) {
           db.appendAudit({
             actor: user.username,
             role: user.role,
             action: 'SYNC_PUSH',
             targetType: 'BATCH',
-            targetId: `${accepted}u/${deletes.length}d`,
-            summary: `Synchronisation : ${accepted} entité(s) enregistrée(s), ${deletes.length} suppression(s), ${conflicts.length} conflit(s) série, ${rejected.length} rejet(s).`,
+            targetId: `${accepted}u/${deleted}d`,
+            summary: `Synchronisation : ${accepted} entité(s) enregistrée(s), ${deleted} suppression(s), ${conflicts.length} conflit(s), ${rejected.length} rejet(s).`,
             deviceId: body.deviceId || null,
           });
         }
-        return sendJson(res, { accepted, deleted: deletes.length, conflicts, rejected, serverTime: new Date().toISOString() }, rejected.length && !accepted ? 400 : 200);
+        return sendJson(res, { accepted, deleted, conflicts, rejected, versions, serverTime: new Date().toISOString() }, rejected.length && !accepted && !deleted ? 400 : 200);
       }
 
       // Binary photo upload/download
@@ -376,7 +579,19 @@ export function createApiServer(opts = {}) {
 
       const photoMatch = pathname.match(/^\/api\/photos\/([^/]+)$/);
       if (photoMatch && req.method === 'GET') {
-        const item = await store.get(decodeURIComponent(photoMatch[1]));
+        const photoId = decodeURIComponent(photoMatch[1]);
+        if (user.delegation !== 'ALL') {
+          const info = db.getPhotoAccessInfo(photoId);
+          const ownerDel = info.capturedBy ? db.getUser(info.capturedBy)?.delegation : null;
+          const allowed =
+            info.capturedBy === user.username ||
+            info.delegations.includes(user.delegation) ||
+            (info.delegations.length === 0 && ownerDel && ownerDel === user.delegation);
+          if (info.exists && !allowed) {
+            return sendJson(res, { error: `Accès photo refusé hors délégation (${user.delegation} uniquement).` }, 403);
+          }
+        }
+        const item = await store.get(photoId);
         if (!item) return sendJson(res, { error: 'Photo introuvable.' }, 404);
         res.writeHead(200, { 'Content-Type': item.mimeType, ...buildCorsHeaders(req) });
         return res.end(item.buffer);
@@ -386,6 +601,10 @@ export function createApiServer(opts = {}) {
       if (pathname === '/api/n1/validate' && req.method === 'POST') {
         if (!hasAnyRole(user, N1_ROLES)) return sendJson(res, { error: 'Validation N1 réservée au Superviseur PROQUELEC.' }, 403);
         const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+        const posteDel = db.getEntity(body.posteId)?.delegation || body.delegation;
+        if (!isWithinDelegation(user, posteDel)) {
+          return sendJson(res, { error: `Validation N1 refusée hors délégation (${user.delegation} uniquement).` }, 403);
+        }
         const v = {
           posteId: body.posteId,
           delegation: body.delegation,
@@ -412,13 +631,17 @@ export function createApiServer(opts = {}) {
       if (recMatch && req.method === 'POST') {
         const posteId = decodeURIComponent(recMatch[1]);
         const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
-        if (['N3_DECISION', 'OPEN_LOT1'].includes(body.action) && !hasAnyRole(user, N3_ROLES)) {
-          return sendJson(res, { error: 'Action réservée au Contrôleur Senelec / ADMIN_SIG.' }, 403);
-        }
-        if (body.action === 'DELIVER_N2' && !hasAnyRole(user, [...N1_ROLES, ...N3_ROLES])) {
-          return sendJson(res, { error: 'Action non autorisée.' }, 403);
-        }
         const record = body.record;
+        if (!record || typeof record !== 'object') {
+          return sendJson(res, { error: 'Enregistrement de réception requis.' }, 400);
+        }
+        if (!canWriteReception(user, record, body.action)) {
+          return sendJson(res, { error: 'Action de réception non autorisée pour ce profil.' }, 403);
+        }
+        const posteDel = db.getEntity(posteId)?.delegation || record.delegation;
+        if (!isWithinDelegation(user, posteDel)) {
+          return sendJson(res, { error: `Transition réception refusée hors délégation (${user.delegation} uniquement).` }, 403);
+        }
         db.setReception(posteId, record);
         db.appendAudit({
           actor: user.username,
@@ -491,11 +714,13 @@ export function createApiServer(opts = {}) {
         return sendJson(res, { ok: true });
       }
 
-      // Exports (STRICT RBAC — agents terrain bloqués §6.4 CDP!)
+      // Exports (STRICT RBAC — agents terrain bloqués §6.4 CDP + isolation délégation)
       if (pathname === '/api/exports/gpkg' && req.method === 'GET') {
         if (!hasAnyRole(user, EXPORT_ROLES)) return sendJson(res, { error: 'Export interdit au profil terrain (§6.4 CDP).' }, 403);
+        const delScope = resolveExportDelegation(user, url.searchParams.get('delegation'));
+        if (!delScope.ok) return sendJson(res, { error: delScope.error }, 403);
         const crs = url.searchParams.get('crs') === 'EPSG:32628' ? 'EPSG:32628' : 'EPSG:4326';
-        const entities = db.listEntities({ delegation: url.searchParams.get('delegation') || 'ALL' });
+        const entities = db.listEntities({ delegation: delScope.delegation });
         const buf = buildGeoPackageBuffer(entities, crs);
         db.appendAudit({ actor: user.username, role: user.role, action: 'EXPORT_GPKG', targetType: 'EXPORT', targetId: crs, summary: `Export GeoPackage (${entities.length} objets, ${crs}).` });
         res.writeHead(200, {
@@ -508,8 +733,10 @@ export function createApiServer(opts = {}) {
 
       if (pathname === '/api/exports/gdb' && req.method === 'GET') {
         if (!hasAnyRole(user, EXPORT_ROLES)) return sendJson(res, { error: 'Export interdit au profil terrain (§6.4 CDP).' }, 403);
+        const delScope = resolveExportDelegation(user, url.searchParams.get('delegation'));
+        if (!delScope.ok) return sendJson(res, { error: delScope.error }, 403);
         const crs = url.searchParams.get('crs') === 'EPSG:32628' ? 'EPSG:32628' : 'EPSG:4326';
-        const entities = db.listEntities({ delegation: url.searchParams.get('delegation') || 'ALL' });
+        const entities = db.listEntities({ delegation: delScope.delegation });
         const result = await exportFileGeodatabaseViaGdal(entities, crs);
         if (!result.available) return sendJson(res, result, 501);
         res.writeHead(200, {
@@ -522,13 +749,16 @@ export function createApiServer(opts = {}) {
 
       if (pathname === '/api/exports/geojson' && req.method === 'GET') {
         if (!hasAnyRole(user, EXPORT_ROLES)) return sendJson(res, { error: 'Export interdit au profil terrain (§6.4 CDP).' }, 403);
+        const delScope = resolveExportDelegation(user, url.searchParams.get('delegation'));
+        if (!delScope.ok) return sendJson(res, { error: delScope.error }, 403);
         const crs = url.searchParams.get('crs') === 'EPSG:32628' ? 'EPSG:32628' : 'EPSG:4326';
-        const entities = db.listEntities({ delegation: url.searchParams.get('delegation') || 'ALL' });
+        const entities = db.listEntities({ delegation: delScope.delegation });
         return sendJson(res, entitiesToGeoJsonServer(entities, crs));
       }
 
-      // OGC API - Features (conforme standard ouvert SIG)
+      // OGC API - Features (conforme standard ouvert SIG — protégé RBAC + délégation)
       if (pathname === '/api/ogc/collections' && req.method === 'GET') {
+        if (!hasAnyRole(user, EXPORT_ROLES)) return sendJson(res, { error: 'Accès OGC API interdit au profil terrain (§6.4 CDP).' }, 403);
         return sendJson(res, {
           collections: ['POSTE_HTA_BT', 'TRANSFORMATEUR', 'TABLEAU_BT', 'DEPART_BT', 'TRONCON_BT', 'SUPPORT_NICHE', 'COFFRET', 'BRANCHEMENT', 'PDL', 'COMPTEUR', 'ECLAIRAGE_PUBLIC', 'SOURCE_ISOLEE'].map((id) => ({
             id,
@@ -540,9 +770,12 @@ export function createApiServer(opts = {}) {
       }
       const ogcMatch = pathname.match(/^\/api\/ogc\/collections\/([^/]+)\/items$/);
       if (ogcMatch && req.method === 'GET') {
+        if (!hasAnyRole(user, EXPORT_ROLES)) return sendJson(res, { error: 'Accès OGC API interdit au profil terrain (§6.4 CDP).' }, 403);
+        const delScope = resolveExportDelegation(user, url.searchParams.get('delegation'));
+        if (!delScope.ok) return sendJson(res, { error: delScope.error }, 403);
         const type = decodeURIComponent(ogcMatch[1]);
         const limit = Math.min(5000, Math.max(1, Number(url.searchParams.get('limit') || 500)));
-        const entities = db.listEntities({ type, limit });
+        const entities = db.listEntities({ type, delegation: delScope.delegation, limit });
         return sendJson(res, { ...entitiesToGeoJsonServer(entities, 'EPSG:4326'), numberReturned: entities.length }, 200, req);
       }
 
@@ -584,6 +817,7 @@ export function createApiServer(opts = {}) {
 
       // ArcGIS REST Server-Side Proxy (real HTTP calls to Esri or embedded mock, SSRF-protected)
       if (pathname === '/api/arcgis/mock-url' && req.method === 'GET') {
+        if (!hasAnyRole(user, EXPORT_ROLES)) return sendJson(res, { error: 'Connecteur ArcGIS réservé.' }, 403, req);
         if (!isMockArcGisAllowed()) return sendJson(res, { error: 'Serveur mock désactivé en production.' }, 403, req);
         const u = await ensureMockArcgis();
         return sendJson(res, { url: u }, 200, req);

@@ -292,6 +292,7 @@ export async function saveWorkspaceNormalized(
     dirtyIds: ws.dirtyIds || [],
     lastSyncAt: ws.lastSyncAt,
     hse: ws.hse,
+    hseLogs: ws.hseLogs || [],
     n1Validations: ws.n1Validations,
     receptions: ws.receptions,
     risks: ws.risks,

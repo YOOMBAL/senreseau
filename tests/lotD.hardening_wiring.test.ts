@@ -4,7 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { getApiBaseUrl, resolveApiUrl, setApiBaseUrl } from '../src/api/client';
-import { createSeedWorkspace } from '../src/domain/seed';
+import { parseImportedEntities } from '../src/domain/exports';
+import { createEmptyWorkspace, createSeedWorkspace } from '../src/domain/seed';
 import {
   base64ToBytes,
   bytesToBase64,
@@ -157,6 +158,7 @@ describe('LOT D — Durcissement sécurité, stockage chiffré, PWA & câblage',
       });
       expect(adminRes.status).toBe(200);
       const { token: adminToken } = (await adminRes.json()) as { token: string };
+      expect((await fetch(`${base}/api/auth/charter`, { method: 'POST', headers: { Authorization: `Bearer ${adminToken}` } })).status).toBe(200);
 
       // Création d'un vrai compte via POST /api/auth/users
       const createRes = await fetch(`${base}/api/auth/users`, {
@@ -173,6 +175,7 @@ describe('LOT D — Durcissement sécurité, stockage chiffré, PWA & câblage',
       });
       expect(agentLogin.status).toBe(200);
       const { token: agentToken } = (await agentLogin.json()) as { token: string };
+      expect((await fetch(`${base}/api/auth/charter`, { method: 'POST', headers: { Authorization: `Bearer ${agentToken}` } })).status).toBe(200);
 
       // Un agent ne peut pas créer de compte
       const forbid = await fetch(`${base}/api/auth/users`, {
@@ -273,5 +276,173 @@ describe('LOT D — Durcissement sécurité, stockage chiffré, PWA & câblage',
     scan('src');
     scan('server');
     scan('scripts');
+  });
+
+  it('applique RBAC réceptions, isolation délégation, OGC API, blocage doublons/versions, merge KV, HSE, workspace vide et import multi-couches', async () => {
+    const empty = createEmptyWorkspace();
+    expect(empty.entities).toHaveLength(0);
+    expect(empty.anomalies).toHaveLength(0);
+    expect(empty.lastSyncAt).toBeNull();
+    expect(empty.hseLogs).toEqual([]);
+
+    // Import multi-couches Point + LineString (EPSG:4326)
+    const geojson = JSON.stringify({
+      type: 'FeatureCollection',
+      features: [
+        {
+          type: 'Feature',
+          geometry: { type: 'LineString', coordinates: [[-17.45, 14.68], [-17.44, 14.69]] },
+          properties: { OBJECTID: 42, CODE: 'TRC-DKR-001', PARENT_ID: 'DEP-1', DELEGATION: 'Dakar', SECTION: '3x70+54.6' },
+        },
+        {
+          type: 'Feature',
+          geometry: { type: 'Point', coordinates: [-17.44, 14.69] },
+          properties: { OBJECTID: 99, CODE: 'CPT-DKR-001', TYPE_OBJET: 'COMPTEUR', PARENT_ID: 'PDL-1', NUMERO_SERIE: '07299990001', PHASE: 'L2' },
+        },
+      ],
+    });
+    const parsed = parseImportedEntities('layer.geojson', geojson, 'sig.test', 'EPSG:4326', 'TRONCON_BT');
+    expect(parsed).toHaveLength(2);
+    expect(parsed[0].type).toBe('TRONCON_BT');
+    expect(parsed[0].objectId).toBe(42);
+    expect(parsed[0].coords).toHaveLength(2);
+    expect(parsed[1].type).toBe('COMPTEUR');
+    expect(parsed[1].attrs.numeroSerie).toBe('07299990001');
+    expect(parsed[1].attrs.phase).toBe('L2');
+
+    // Backend HTTP : RBAC réceptions, délégation, doublons, version optimiste, merge anomalies & HSE
+    process.env.RGCS_ALLOW_DEMO_USERS = 'true';
+    process.env.RGCS_DEMO_PASSWORD = 'ConformPass2026!';
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rgcs-lotd-conf-'));
+    const api = createApiServer({ dataDir: tmpDir, dbPath: path.join(tmpDir, 'c.sqlite'), photosDir: path.join(tmpDir, 'p') });
+    await new Promise<void>((r) => api.server.listen(0, '127.0.0.1', () => r()));
+    const { port } = api.server.address() as { port: number };
+    const base = `http://127.0.0.1:${port}`;
+    const auth = async (username: string, password = 'ConformPass2026!') => {
+      const r = await fetch(`${base}/api/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, password }) });
+      const { token } = (await r.json()) as { token: string };
+      await fetch(`${base}/api/auth/charter`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
+      return token;
+    };
+
+    try {
+      const adminTok = await auth('admin.sig');
+      const dakarTok = await auth('agent.dakar');
+      const supTok = await auth('sup.n1');
+
+      await fetch(`${base}/api/auth/users`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${adminTok}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'agent.drco', fullName: 'Agent DRCO', role: 'AGENT_DEPART', delegation: 'DRCO', password: 'ConformPass2026!' }),
+      });
+      const drcoTok = await auth('agent.drco');
+
+      await fetch(`${base}/api/auth/users`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${adminTok}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'sup.dakar', fullName: 'Sup Dakar', role: 'SUPERVISEUR_N1', delegation: 'Dakar', password: 'ConformPass2026!' }),
+      });
+      const supDakarTok = await auth('sup.dakar');
+
+      // 1. Agent Dakar crée un poste + compteur + anomalie A1 + HSE validée + tentative d'injection réception ACCEPTE
+      const now = new Date().toISOString();
+      const push1 = await fetch(`${base}/api/sync/push`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${dakarTok}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          deviceId: 'TAB-DKR-1',
+          entities: [
+            { id: 'PST-DKR-900', code: 'PST-DKR-900', type: 'POSTE_HTA_BT', label: 'Poste 900', delegation: 'Dakar', lat: 14.68, lon: -17.45, version: 1, attrs: {} },
+            { id: 'CPT-DKR-900', code: 'CPT-DKR-900', type: 'COMPTEUR', label: 'Cpt 900', delegation: 'Dakar', lat: 14.681, lon: -17.45, version: 1, attrs: { numeroSerie: '07388887777', phase: 'L1' } },
+          ],
+          anomalies: [{ id: 'ANO-1', circuit: 'SECURITE', entityId: 'PST-DKR-900', updatedAt: now, observation: 'Porte ouverte' }],
+          hse: { validated: true, validatedAt: now, equipeCode: 'EQ-DKR-01', badgeRgcs: 'B-01', checked: { epi1: true } },
+          receptions: { 'PST-DKR-900': { posteId: 'PST-DKR-900', delegation: 'Dakar', status: 'ACCEPTE', ouvertLot1: true } },
+        }),
+      });
+      expect(push1.status).toBe(200);
+      const p1 = await push1.json();
+      expect(p1.accepted).toBe(2);
+      expect(p1.versions['PST-DKR-900']).toBe(1);
+
+      // La réception injectée par l'agent est ignorée
+      const wsAdmin1 = await (await fetch(`${base}/api/workspace`, { headers: { Authorization: `Bearer ${adminTok}` } })).json();
+      expect(wsAdmin1.receptions['PST-DKR-900']).toBeUndefined();
+      expect(wsAdmin1.hseLogs).toHaveLength(1);
+      expect(wsAdmin1.hseLogs[0].equipeCode).toBe('EQ-DKR-01');
+
+      // 2. Superviseur N1 ne peut pas non plus contourner via action inconnue sur /transition
+      const bypass = await fetch(`${base}/api/receptions/PST-DKR-900/transition`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${supTok}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'UNKNOWN_BYPASS', record: { posteId: 'PST-DKR-900', status: 'ACCEPTE', ouvertLot1: true } }),
+      });
+      expect(bypass.status).toBe(403);
+
+      // 3. Agent DRCO bloqué sur écriture/suppression Dakar, mais son anomalie A2 fusionne avec A1 ; doublon série bloqué
+      const push2 = await fetch(`${base}/api/sync/push`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${drcoTok}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          entities: [
+            { id: 'PST-DKR-900', code: 'PST-DKR-900', type: 'POSTE_HTA_BT', label: 'Hijack', delegation: 'DRCO', lat: 14.79, lon: -16.92, version: 5, attrs: {} },
+            { id: 'CPT-DRCO-901', code: 'CPT-DRCO-901', type: 'COMPTEUR', label: 'Doublon', delegation: 'DRCO', lat: 14.79, lon: -16.92, version: 1, attrs: { numeroSerie: '07388887777', phase: 'L1' } },
+          ],
+          deleteIds: ['PST-DKR-900'],
+          anomalies: [
+            { id: 'ANO-2', circuit: 'TERRAIN', entityId: 'CPT-DRCO-901', updatedAt: now, observation: 'Accès difficile' },
+            { id: 'ANO-TEL', circuit: 'TERRAIN', entityId: 'CPT-DRCO-901', updatedAt: now, observation: 'Appeler 77 123 45 67' },
+          ],
+        }),
+      });
+      const p2 = await push2.json();
+      expect(p2.accepted).toBe(0);
+      expect(p2.deleted).toBe(0);
+      expect(p2.rejected.some((r: { id: string }) => r.id === 'PST-DKR-900')).toBe(true);
+      expect(p2.rejected.some((r: { id: string }) => r.id === 'ANO-TEL')).toBe(true);
+      expect(p2.conflicts.some((c: { id: string; kind: string }) => c.id === 'CPT-DRCO-901' && c.kind === 'SERIAL')).toBe(true);
+
+      // Doublon NON inséré + ANO-1 et ANO-2 toutes deux préservées (ANO-TEL rejetée)
+      const wsAdmin2 = await (await fetch(`${base}/api/workspace`, { headers: { Authorization: `Bearer ${adminTok}` } })).json();
+      expect(wsAdmin2.entities.find((e: { id: string }) => e.id === 'CPT-DRCO-901')).toBeUndefined();
+      expect(wsAdmin2.anomalies.map((a: { id: string }) => a.id).sort()).toEqual(['ANO-1', 'ANO-2']);
+
+      // 4. Verrouillage optimiste version : admin met à jour (v1 -> v2), puis agent pousse v1 -> conflit VERSION
+      const upAdmin = await (await fetch(`${base}/api/sync/push`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${adminTok}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ entities: [{ id: 'PST-DKR-900', code: 'PST-DKR-900', type: 'POSTE_HTA_BT', label: 'Poste 900 v2', delegation: 'Dakar', lat: 14.68, lon: -17.45, version: 1, attrs: {} }] }),
+      })).json();
+      expect(upAdmin.versions['PST-DKR-900']).toBe(2);
+
+      const stale = await (await fetch(`${base}/api/sync/push`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${dakarTok}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ entities: [{ id: 'PST-DKR-900', code: 'PST-DKR-900', type: 'POSTE_HTA_BT', label: 'Stale v1', delegation: 'Dakar', lat: 14.68, lon: -17.45, version: 1, attrs: {} }] }),
+      })).json();
+      expect(stale.accepted).toBe(0);
+      expect(stale.conflicts[0]).toMatchObject({ id: 'PST-DKR-900', kind: 'VERSION', clientVersion: 1, serverVersion: 2 });
+
+      // 5. Isolation délégation sur export, OGC API Features, photos & statut REJETE
+      expect((await fetch(`${base}/api/receptions/PST-DKR-900/transition`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${supTok}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'DELIVER_N2', record: { posteId: 'PST-DKR-900', status: 'REJETE' } }),
+      })).status).toBe(403);
+      await fetch(`${base}/api/photos`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${dakarTok}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: 'PH-DKR-SECRET', dataBase64: Buffer.from('dkr').toString('base64') }),
+      });
+      expect((await fetch(`${base}/api/photos/PH-DKR-SECRET`, { headers: { Authorization: `Bearer ${drcoTok}` } })).status).toBe(403);
+      expect((await fetch(`${base}/api/photos/PH-DKR-SECRET`, { headers: { Authorization: `Bearer ${supDakarTok}` } })).status).toBe(200);
+      expect((await fetch(`${base}/api/exports/geojson?delegation=DRCO`, { headers: { Authorization: `Bearer ${supDakarTok}` } })).status).toBe(403);
+      expect((await fetch(`${base}/api/ogc/collections`, { headers: { Authorization: `Bearer ${dakarTok}` } })).status).toBe(403);
+      expect((await fetch(`${base}/api/ogc/collections/POSTE_HTA_BT/items?delegation=DRCO`, { headers: { Authorization: `Bearer ${supDakarTok}` } })).status).toBe(403);
+      expect((await fetch(`${base}/api/ogc/collections/POSTE_HTA_BT/items`, { headers: { Authorization: `Bearer ${supDakarTok}` } })).status).toBe(200);
+    } finally {
+      await api.closeAll();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

@@ -42,27 +42,67 @@ export function CopilDashboard({
     return workspace.entities.filter((e) => (e.sd || e.attrs?.sd) === sdFilter);
   }, [workspace.entities, sdFilter]);
 
+  const scopedHseLogs = useMemo(() => {
+    const logs = workspace.hseLogs || [];
+    if (sdFilter === 'ALL') return logs;
+    const sdMeta = ALL_SDS.find((s) => s.sd === sdFilter);
+    return sdMeta ? logs.filter((l) => l.delegation === sdMeta.delegation || l.delegation === 'ALL') : logs;
+  }, [workspace.hseLogs, sdFilter]);
+
   const kpis = useMemo(() => {
     const postes = scopedEntities.filter((e) => e.type === 'POSTE_HTA_BT');
-    const recs = Object.values(workspace.receptions);
+    const scopedPosteIds = new Set(postes.map((p) => p.id));
+    const scopedEntityIds = new Set(scopedEntities.map((e) => e.id));
+    const recs = sdFilter === 'ALL'
+      ? Object.values(workspace.receptions)
+      : Object.values(workspace.receptions).filter((r) => scopedPosteIds.has(r.posteId));
+    const scopedReserves = sdFilter === 'ALL'
+      ? workspace.reserves
+      : workspace.reserves.filter((r) => Boolean(r.posteId && scopedPosteIds.has(r.posteId)));
+    const scopedAnomalies = sdFilter === 'ALL'
+      ? workspace.anomalies
+      : workspace.anomalies.filter((a) => scopedEntityIds.has(a.entityId));
+
     const acceptes = recs.filter((r) => r.status === 'ACCEPTE' || r.status === 'ACCEPTE_AVEC_RESERVES').length;
     const directAccept = recs.filter((r) => r.status === 'ACCEPTE' && r.nbRejetsN3 === 0).length;
     const ouvertsLot1 = recs.filter((r) => r.ouvertLot1).length;
     const reviewed = scopedEntities.filter((e) => e.reviewStatus === 'VALIDE').length;
-    const totalRes = workspace.reserves.length;
-    const slaResOk = workspace.reserves.filter((r) => r.statut === 'Levée' || r.joursOuvresEcoules <= r.slaJoursOuvres).length;
-    const secAno = workspace.anomalies.filter((a) => a.circuit === 'SECURITE');
+    const totalRes = scopedReserves.length;
+    const slaResOk = scopedReserves.filter((r) => r.statut === 'Levée' || r.joursOuvresEcoules <= r.slaJoursOuvres).length;
+    const secAno = scopedAnomalies.filter((a) => a.circuit === 'SECURITE');
     const secOk = secAno.filter((a) => a.statut !== 'Signalée' || a.pointFocalNotifie).length;
 
-    const a01 = postes.length ? `${((acceptes / postes.length) * 100).toFixed(1)} % (instance)` : '0 %';
+    // A01 : avancement mensuel rapporté à la cible officielle §7.2 (9 789 postes national ou délégation du SD)
+    const sdMeta = sdFilter === 'ALL' ? null : ALL_SDS.find((s) => s.sd === sdFilter);
+    const delMeta = sdMeta ? DELEGATIONS.find((d) => d.code === sdMeta.delegation) : null;
+    const targetPostes = delMeta ? delMeta.ciblePostes : OFFICIAL_TOTALS.postes;
+    const activeMonths = new Set(
+      recs
+        .map((r) => (r.decidedAt || r.n3CheckedAt || r.deliveredAt || '').slice(0, 7))
+        .filter((m) => m.length === 7)
+    );
+    const monthCount = Math.max(1, activeMonths.size);
+    const a01MonthlyPct = targetPostes > 0 ? (acceptes / targetPostes / monthCount) * 100 : 0;
+    const a01CumulPct = targetPostes > 0 ? (acceptes / targetPostes) * 100 : 0;
+    const a01 = `${a01MonthlyPct.toFixed(2)} %/mois (${a01CumulPct.toFixed(2)} % · ${acceptes}/${targetPostes.toLocaleString('fr-FR')})`;
+
+    // A03 : productivité réelle = objets collectés / nombre réel de couples (agent, jour)
+    const agentDays = new Set(
+      scopedEntities
+        .filter((e) => e.createdBy && e.createdAt)
+        .map((e) => `${e.createdBy}|${String(e.createdAt).slice(0, 10)}`)
+    );
+    const a03 = scopedEntities.length
+      ? `${(scopedEntities.length / Math.max(1, agentDays.size)).toFixed(1)} obj/agent/j (${agentDays.size} a·j)`
+      : '0 obj/agent/j';
+
     const a02 = postes.length ? `${Math.round((ouvertsLot1 / postes.length) * 100)} %` : '0 %';
-    const a03 = `${(scopedEntities.length / Math.max(1, 20)).toFixed(1)} obj/agent/j`;
     const a04 = scopedEntities.length ? `${Math.round((reviewed / scopedEntities.length) * 100)} %` : '100 %';
     const a05 = acceptes ? `${Math.round((directAccept / acceptes) * 100)} %` : '0 %';
     const a06 = totalRes ? `${Math.round((slaResOk / totalRes) * 100)} %` : '100 %';
     const a07 = secAno.length ? `${Math.round((secOk / secAno.length) * 100)} %` : '100 %';
     return { A01: a01, A02: a02, A03: a03, A04: a04, A05: a05, A06: a06, A07: a07 } as Record<string, string>;
-  }, [scopedEntities, workspace.receptions, workspace.reserves, workspace.anomalies]);
+  }, [scopedEntities, sdFilter, workspace.receptions, workspace.reserves, workspace.anomalies]);
 
   const handleExportReport = (kind: (typeof REPORT_CATALOG)[number]['id'], format: 'md' | 'html') => {
     const rep = generateAnnexeCReport(kind, workspace, actor);
@@ -110,6 +150,18 @@ export function CopilDashboard({
             <div className="text-[10px] text-slate-500 leading-tight mt-0.5">{m.label}</div>
           </div>
         ))}
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 p-2.5 sl-card">
+          <div className="flex items-center justify-between">
+            <span className="font-mono font-extrabold text-emerald-800">HSE</span>
+            <span className="text-[9px] px-1.5 py-0.5 rounded font-bold bg-emerald-100 text-emerald-800">§7.4</span>
+          </div>
+          <div className="text-sm font-extrabold text-slate-900 mt-1">
+            {scopedHseLogs.length} départ(s) validé(s)
+          </div>
+          <div className="text-[10px] text-slate-600 leading-tight mt-0.5">
+            {scopedHseLogs.filter((l) => l.date === new Date().toISOString().slice(0, 10)).length} aujourd’hui (synchronisés)
+          </div>
+        </div>
       </div>
 
       {/* Tableau officiel §7.2 par délégation */}
@@ -123,7 +175,7 @@ export function CopilDashboard({
               <th className="py-1.5 px-2 text-right">Départs cible</th>
               <th className="py-1.5 px-2 text-center">Éq. P / D</th>
               <th className="py-1.5 px-2 text-center">Sup.</th>
-              <th className="py-1.5 px-2 text-center">Base démo</th>
+              <th className="py-1.5 px-2 text-center">Base collectée</th>
               <th className="py-1.5 pl-2">Contraintes</th>
             </tr>
           </thead>
@@ -210,7 +262,10 @@ export function CopilDashboard({
             <AlertTriangle className="w-4 h-4 text-amber-600" /> Réserves N2/N3 (SLA 10 jours ouvrés)
           </div>
           <div className="space-y-1.5 max-h-40 overflow-y-auto">
-            {workspace.reserves.map((r) => {
+            {(sdFilter === 'ALL'
+              ? workspace.reserves
+              : workspace.reserves.filter((r) => scopedEntities.some((e) => e.id === r.posteId))
+            ).map((r) => {
               const late = r.statut === 'Ouverte' && r.joursOuvresEcoules > r.slaJoursOuvres;
               return (
                 <div key={r.id} className={`p-2 rounded-lg border flex items-center justify-between gap-2 text-[11px] ${late ? 'bg-red-50 border-red-300' : 'bg-slate-50 border-slate-200'}`}>

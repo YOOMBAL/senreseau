@@ -44,7 +44,7 @@ afterAll(async () => {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
-async function login(username: string): Promise<string> {
+async function login(username: string, acceptCharter = true): Promise<string> {
   const res = await fetch(`${apiBase}/api/auth/login`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -52,6 +52,13 @@ async function login(username: string): Promise<string> {
   });
   expect(res.status).toBe(200);
   const data = (await res.json()) as { token: string };
+  if (acceptCharter) {
+    const ch = await fetch(`${apiBase}/api/auth/charter`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${data.token}` },
+    });
+    expect(ch.status).toBe(200);
+  }
   return data.token;
 }
 
@@ -100,16 +107,10 @@ describe('LOT B — Backend HTTP réel, RBAC, CDP, Audit SHA-256, GPKG & Bloom',
 
     expect((await fetch(`${apiBase}/api/workspace`)).status).toBe(401);
 
-    const agentTok = await login('agent.dakar');
-    const gpkgRes = await fetch(`${apiBase}/api/exports/gpkg`, { headers: { Authorization: `Bearer ${agentTok}` } });
-    expect(gpkgRes.status).toBe(403);
-
-    const n3Res = await fetch(`${apiBase}/api/receptions/PST-DKR-001/transition`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${agentTok}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: 'N3_DECISION', record: { status: 'ACCEPTE' } }),
-    });
-    expect(n3Res.status).toBe(403);
+    const agentTok = await login('agent.dakar', false);
+    // Avant signature charte CDP : accès métier bloqué (403), mais MDM status autorisé
+    expect((await fetch(`${apiBase}/api/workspace`, { headers: { Authorization: `Bearer ${agentTok}` } })).status).toBe(403);
+    expect((await fetch(`${apiBase}/api/mdm/status?deviceId=TAB-TEST-01`, { headers: { Authorization: `Bearer ${agentTok}` } })).status).toBe(200);
 
     const charterRes = await fetch(`${apiBase}/api/auth/charter`, {
       method: 'POST',
@@ -117,6 +118,19 @@ describe('LOT B — Backend HTTP réel, RBAC, CDP, Audit SHA-256, GPKG & Bloom',
     });
     expect(charterRes.status).toBe(200);
     expect((await charterRes.json()).charterAccepted).toBe(true);
+
+    const gpkgRes = await fetch(`${apiBase}/api/exports/gpkg`, { headers: { Authorization: `Bearer ${agentTok}` } });
+    expect(gpkgRes.status).toBe(403);
+
+    const ogcRes = await fetch(`${apiBase}/api/ogc/collections/POSTE_HTA_BT/items`, { headers: { Authorization: `Bearer ${agentTok}` } });
+    expect(ogcRes.status).toBe(403);
+
+    const n3Res = await fetch(`${apiBase}/api/receptions/PST-DKR-001/transition`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${agentTok}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'N3_DECISION', record: { status: 'ACCEPTE' } }),
+    });
+    expect(n3Res.status).toBe(403);
   });
 
   it('rejette les numéros de téléphone côté serveur, synchronise les entités et détecte les doublons inter-équipes', async () => {
@@ -141,8 +155,8 @@ describe('LOT B — Backend HTTP réel, RBAC, CDP, Audit SHA-256, GPKG & Bloom',
     });
     expect(okRes.status).toBe(200);
     const okData = await okRes.json();
-    expect(okData.accepted).toBe(ws.entities.length);
-    expect(okData.conflicts.length).toBeGreaterThanOrEqual(1); // 04128952001 doublon
+    expect(okData.conflicts.length).toBeGreaterThanOrEqual(1); // 04128952001 doublon bloqué
+    expect(okData.accepted).toBe(ws.entities.length - okData.conflicts.length);
 
     // Bloom filter inter-équipes
     const bloomJson = await (await fetch(`${apiBase}/api/dedup/bloom`, { headers: { Authorization: `Bearer ${agentTok}` } })).json();

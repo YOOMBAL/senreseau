@@ -243,6 +243,33 @@ export interface SyncQueueItem {
   lastError?: string;
 }
 
+export interface HseLogEntry {
+  id: string;
+  date: string;
+  username: string;
+  fullName: string;
+  delegation: DelegationCode | 'ALL';
+  equipeCode: string;
+  badgeRgcs: string;
+  monteurNom: string;
+  controleurSenelec: string;
+  validated: boolean;
+  validatedAt: string;
+  checkedCount: number;
+  deviceId?: string | null;
+}
+
+export interface SyncConflict {
+  id: string;
+  kind?: 'SERIAL' | 'VERSION';
+  serial?: string;
+  existingEntityId?: string;
+  delegation?: string;
+  clientVersion?: number;
+  serverVersion?: number;
+  reason?: string;
+}
+
 export interface HseState {
   validated: boolean;
   validatedAt: string | null;
@@ -284,6 +311,7 @@ export interface QualityConfig {
   maxPhaseImbalancePct: number;
   allowAttachmentToConfirm: boolean;
   requireDailyReviewForN1: boolean;
+  enforceHseBeforeCapture?: boolean;
   rules: QualityRuleConfig[];
 }
 
@@ -395,6 +423,7 @@ export interface WorkspaceState {
   dirtyIds?: string[]; // IDs d'entités modifiées depuis la dernière synchro (delta sync)
   lastSyncAt: string | null;
   hse: HseState;
+  hseLogs?: HseLogEntry[];
   n1Validations: Record<string, N1PosteValidation>; // Keyed by POSTE ID (and migrated cleanly)
   receptions: Record<string, PosteReceptionRecord>; // Keyed by POSTE ID
   risks: RiskItem[];

@@ -13,6 +13,7 @@ import type {
   FieldPhoto,
   NetworkEntity,
   N1PosteValidation,
+  ObjectTypeKey,
   PosteReceptionRecord,
 } from './types';
 
@@ -532,11 +533,12 @@ export function parseCsvLines(text: string): string[][] {
   });
 }
 
-export function parseImportedPostes(
+export function parseImportedEntities(
   fileName: string,
   text: string,
   actor = 'import.sig',
-  inputCrs: CrsCode = 'EPSG:4326'
+  inputCrs: CrsCode = 'EPSG:4326',
+  defaultType: ObjectTypeKey = 'POSTE_HTA_BT'
 ): NetworkEntity[] {
   const now = new Date().toISOString();
   const out: NetworkEntity[] = [];
@@ -549,43 +551,102 @@ export function parseImportedPostes(
   };
 
   if (fileName.toLowerCase().endsWith('.geojson') || fileName.toLowerCase().endsWith('.json') || text.trim().startsWith('{')) {
-    const json = JSON.parse(text) as { features?: { geometry?: { type: string; coordinates: number[] }; properties?: Record<string, unknown> }[] };
+    const json = JSON.parse(text) as {
+      features?: {
+        geometry?: { type: string; coordinates: unknown };
+        properties?: Record<string, unknown>;
+      }[];
+    };
+    const validTypes = new Set(Object.keys(OBJECT_TYPE_MAP));
     for (const [idx, f] of (json.features || []).entries()) {
-      if (!f.geometry || f.geometry.type !== 'Point') continue;
-      const [x, y] = f.geometry.coordinates;
-      const [lat, lon] = toLatLon(Number(x), Number(y));
+      const g = f.geometry;
+      if (!g || !g.type) continue;
+      let lat = 0;
+      let lon = 0;
+      let coords: [number, number][] | undefined;
+
+      if (g.type === 'Point' && Array.isArray(g.coordinates) && g.coordinates.length >= 2) {
+        const [x, y] = g.coordinates as number[];
+        [lat, lon] = toLatLon(Number(x), Number(y));
+      } else if (g.type === 'LineString' && Array.isArray(g.coordinates) && g.coordinates.length >= 2) {
+        coords = (g.coordinates as number[][]).map((pt) => toLatLon(Number(pt[0]), Number(pt[1])));
+        const mid = coords[Math.floor(coords.length / 2)];
+        lat = mid[0];
+        lon = mid[1];
+      } else if (g.type === 'MultiLineString' && Array.isArray(g.coordinates) && g.coordinates.length > 0) {
+        const first = (g.coordinates as number[][][])[0];
+        if (!Array.isArray(first) || first.length < 2) continue;
+        coords = first.map((pt) => toLatLon(Number(pt[0]), Number(pt[1])));
+        const mid = coords[Math.floor(coords.length / 2)];
+        lat = mid[0];
+        lon = mid[1];
+      } else {
+        continue;
+      }
+
+      if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
       const p = f.properties || {};
-      const id = String(p.ID_POSTE || p.id || p.code || `PST-IMP-${idx + 1}`);
+      const rawType = String(p.TYPE_OBJET || p.type || defaultType).trim();
+      const entityType: ObjectTypeKey = (validTypes.has(rawType) ? rawType : defaultType) as ObjectTypeKey;
+      const prefix = OBJECT_TYPE_MAP[entityType]?.prefix || 'OBJ';
+      const id = String(p.CODE || p.code || p.ID_OBJET || (entityType === 'POSTE_HTA_BT' ? p.ID_POSTE : '') || p.id || p.OBJECTID || `${prefix}-IMP-${idx + 1}`);
       const delegation = normalizeDelegationInput(p.DELEGATION || p.delegation);
+      const rawOid = p.OBJECTID ?? p.objectId;
+      const objectId = rawOid !== undefined && rawOid !== null && Number.isFinite(Number(rawOid)) ? Number(rawOid) : undefined;
+      const rawParent = p.PARENT_ID ?? p.parentId ?? (entityType === 'DEPART_BT' ? p.ID_POSTE : null);
+      const parentId = entityType === 'POSTE_HTA_BT' || entityType === 'SOURCE_ISOLEE'
+        ? null
+        : (rawParent ? String(rawParent) : null);
+
+      const attrs: Record<string, unknown> = entityType === 'POSTE_HTA_BT'
+        ? {
+            agence: String(p.AGENCE || p.agence || ''),
+            sd: String(p.SD || p.sd || ''),
+            typePoste: String(p.TYPE_POSTE || p.typePoste || 'Cabine maçonnée'),
+            puissanceKva: Number(p.PUISSANCE_KVA || p.puissanceKva || 250),
+            etatConstate: String(p.ETAT || p.etatConstate || 'Bon'),
+            statut: String(p.STATUT || p.statut || 'Importé Senelec'),
+          }
+        : {
+            etatConstate: String(p.ETAT || p.etatConstate || 'Bon'),
+            ...(p.NUMERO_SERIE || p.numeroSerie ? { numeroSerie: String(p.NUMERO_SERIE || p.numeroSerie) } : {}),
+            ...(p.PHASE || p.phase ? { phase: String(p.PHASE || p.phase) } : {}),
+            ...(p.SECTION || p.section ? { section: String(p.SECTION || p.section) } : {}),
+            ...(p.MODE_POSE || p.modePose ? { modePose: String(p.MODE_POSE || p.modePose) } : {}),
+            ...(p.TYPE_COMPTEUR || p.typeCompteur ? { typeCompteur: String(p.TYPE_COMPTEUR || p.typeCompteur) } : {}),
+            ...(p.NIVEAU_TENSION || p.niveauTension ? { niveauTension: String(p.NIVEAU_TENSION || p.niveauTension) } : {}),
+            ...(p.ETIQUETTE || p.etiquette ? { etiquette: String(p.ETIQUETTE || p.etiquette) } : {}),
+            ...(p.QUARTIER || p.quartier ? { quartier: String(p.QUARTIER || p.quartier) } : {}),
+            ...(p.ID_POSTE ? { idPoste: String(p.ID_POSTE) } : {}),
+            ...(p.ID_DEPART ? { idDepart: String(p.ID_DEPART) } : {}),
+          };
+
+      const rawAtt = String(p.STATUT_RATTACHEMENT || p.attachmentStatus || 'CONFIRME');
+      const attachmentStatus = rawAtt === 'A_CONFIRMER' ? 'A_CONFIRMER' : 'CONFIRME';
       out.push({
         id,
-        globalId: String(p.GlobalID || generateGlobalId()),
-        code: id,
-        type: 'POSTE_HTA_BT',
-        label: String(p.LIBELLE || p.nom || p.name || `Poste ${id}`),
+        globalId: String(p.GlobalID || p.globalId || generateGlobalId()),
+        objectId,
+        code: String(p.CODE || p.code || id),
+        type: entityType,
+        label: String(p.LIBELLE || p.libelle || p.nom || p.name || `${OBJECT_TYPE_MAP[entityType]?.label || entityType} ${id}`),
         delegation,
         sd: String(p.SD || p.sd || ''),
-        parentId: null,
-        attachmentStatus: 'CONFIRME',
+        parentId,
+        attachmentStatus,
         lat,
         lon,
-        precisionGps: 2.0,
-        gnssMeta: { precisionM: 2.0, source: 'GEOLOCATION' },
+        ...(coords ? { coords } : {}),
+        precisionGps: Number(p.PRECISION_GPS ?? p.precisionGps ?? 2.0),
+        gnssMeta: { precisionM: Number(p.PRECISION_GPS ?? p.precisionGps ?? 2.0), source: 'GEOLOCATION' },
         photoId: null,
-        createdAt: now,
-        createdBy: actor,
-        updatedAt: now,
+        createdAt: String(p.CREATED_AT || now),
+        createdBy: String(p.CREATED_BY || actor),
+        updatedAt: String(p.UPDATED_AT || now),
         updatedBy: actor,
         reviewStatus: 'NON_REVU',
-        version: 1,
-        attrs: {
-          agence: String(p.AGENCE || p.agence || ''),
-          sd: String(p.SD || p.sd || ''),
-          typePoste: String(p.TYPE_POSTE || p.typePoste || 'Cabine maçonnée'),
-          puissanceKva: Number(p.PUISSANCE_KVA || p.puissanceKva || 250),
-          etatConstate: 'Bon',
-          statut: 'Importé Senelec',
-        },
+        version: Number(p.VERSION ?? p.version ?? 1) || 1,
+        attrs,
       });
     }
     return out;
@@ -632,6 +693,15 @@ export function parseImportedPostes(
     });
   }
   return out;
+}
+
+export function parseImportedPostes(
+  fileName: string,
+  text: string,
+  actor = 'import.sig',
+  inputCrs: CrsCode = 'EPSG:4326'
+): NetworkEntity[] {
+  return parseImportedEntities(fileName, text, actor, inputCrs, 'POSTE_HTA_BT');
 }
 
 export function downloadBlob(filename: string, blob: Blob): void {

@@ -168,6 +168,7 @@ describe('LOT C — Tests de charge (10 000 entités, filtre de Bloom 2,3 M, 148
         body: JSON.stringify({ username: 'agent.dakar', password: 'LoadPassword2026!' }),
       });
       const { token } = (await loginRes.json()) as { token: string };
+      await fetch(`${base}/api/auth/charter`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
       const now = new Date().toISOString();
 
       const tasks = Array.from({ length: 148 }, (_, i) =>

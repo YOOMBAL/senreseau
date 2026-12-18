@@ -602,5 +602,46 @@ export function createSeedWorkspace(): WorkspaceState {
     enforceOnePosteAtATime: true,
     offlinePacks: [],
     resourceStats: DEFAULT_RESOURCE_STATS,
+    hseLogs: [],
+  };
+}
+
+/** Espace de travail vierge pour la production (zéro donnée fictive) et après effacement MDM. */
+export function createEmptyWorkspace(): WorkspaceState {
+  return {
+    entities: [],
+    photos: {},
+    anomalies: [],
+    reserves: [],
+    syncQueue: [],
+    deletedIds: [],
+    dirtyIds: [],
+    lastSyncAt: null,
+    hse: {
+      validated: false,
+      validatedAt: null,
+      equipeCode: '',
+      monteurNom: '',
+      habilitation: '',
+      agentNom: '',
+      controleurSenelec: '',
+      badgeRgcs: '',
+      lettreIntroduction: false,
+      attestationAssurance: false,
+      checked: {},
+    },
+    hseLogs: [],
+    n1Validations: {},
+    receptions: {},
+    risks: [],
+    auditLogs: [],
+    arcgisLogs: [],
+    qualityConfig: DEFAULT_QUALITY_CONFIG,
+    projectPhase: 'PILOTE',
+    activeLockedPosteId: null,
+    enforceOnePosteAtATime: true,
+    offlinePacks: [],
+    activePmtilesUrl: null,
+    resourceStats: DEFAULT_RESOURCE_STATS,
   };
 }

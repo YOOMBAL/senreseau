@@ -8,6 +8,7 @@ import type {
   N1PosteValidation,
   PosteReceptionRecord,
   QualityConfig,
+  SyncConflict,
   UserSession,
 } from '../domain/types';
 
@@ -99,14 +100,33 @@ export const apiClient = {
 
   pullWorkspace: (token: string) => apiFetch<Record<string, unknown>>('/api/workspace', { token }),
 
-  pushSync: (token: string, payload: Record<string, unknown>) =>
-    apiFetch<{
-      accepted: number;
-      deleted: number;
-      conflicts: { id: string; serial: string; existingEntityId: string; delegation: string }[];
-      rejected: { id: string; reason: string }[];
-      serverTime: string;
-    }>('/api/sync/push', { method: 'POST', token, body: payload }),
+  async pushSync(token: string, payload: Record<string, unknown>): Promise<{
+    accepted: number;
+    deleted: number;
+    conflicts: SyncConflict[];
+    rejected: { id: string; reason: string }[];
+    versions?: Record<string, number>;
+    serverTime: string;
+  }> {
+    const res = await fetch(resolveApiUrl('/api/sync/push'), {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const text = await res.text();
+    const data = text ? JSON.parse(text) : {};
+    if (!res.ok && !(res.status === 400 && Array.isArray(data.rejected))) {
+      throw new Error(data?.error || `HTTP ${res.status}`);
+    }
+    return {
+      accepted: Number(data.accepted || 0),
+      deleted: Number(data.deleted || 0),
+      conflicts: Array.isArray(data.conflicts) ? data.conflicts : [],
+      rejected: Array.isArray(data.rejected) ? data.rejected : [],
+      versions: data.versions && typeof data.versions === 'object' ? data.versions : {},
+      serverTime: String(data.serverTime || new Date().toISOString()),
+    };
+  },
 
   uploadPhoto: (
     token: string,

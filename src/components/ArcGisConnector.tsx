@@ -22,6 +22,7 @@ import {
   buildShapefileZip,
   downloadBlob,
   downloadTextFile,
+  parseImportedEntities,
   parseImportedPostes,
 } from '../domain/exports';
 import { formatDateTimeFR } from '../domain/engineering';
@@ -171,12 +172,37 @@ export function ArcGisConnector({
         onAddLog({ direction: 'Senelec → App', status: 'Succès', detail: `Domaines & sous-types ArcGIS fusionnés sur ${mergedCount}/${targetLayers.length} couche(s).` });
         onToast(`Smart Forms synchronisés (${mergedCount} couche(s)).`, 'success');
       } else if (op === 'pull') {
-        const pullLayer = selectedLayerId === 'ALL' ? OBJECT_TYPES[0] : targetLayers[0] || OBJECT_TYPES[0];
-        const res = await apiClient.arcgisProxy<{ features: { geometry: { type: string; coordinates: number[] | number[][] }; properties: Record<string, unknown> }[]; pages: number }>(session.token, 'pull', { ...base, layerId: pullLayer.layerId, pageSize: 2, outSR: crs === 'EPSG:32628' ? '32628' : '4326' });
-        const parsed = parseImportedPostes('arcgis.geojson', JSON.stringify({ type: 'FeatureCollection', features: res.features }), session.username, crs);
-        onImportEntities(parsed);
-        onAddLog({ direction: 'Senelec → App', status: 'Succès', detail: `Pull couche ${pullLayer.layerId} (${pullLayer.layer}, ${res.pages} page(s)) : ${parsed.length} objet(s) importé(s).` });
-        onToast(`${parsed.length} objet(s) importé(s) depuis ${pullLayer.layer} (${res.pages} pages).`, 'success');
+        const allParsed: NetworkEntity[] = [];
+        let totalPages = 0;
+        let pulledLayers = 0;
+        const pageSize = useLocalMock ? 200 : 1000;
+        for (const t of targetLayers) {
+          try {
+            const res = await apiClient.arcgisProxy<{
+              features: { geometry: { type: string; coordinates: unknown }; properties: Record<string, unknown> }[];
+              pages: number;
+            }>(session.token, 'pull', { ...base, layerId: t.layerId, pageSize, outSR: crs === 'EPSG:32628' ? '32628' : '4326' });
+            totalPages += res.pages || 0;
+            pulledLayers += 1;
+            const parsed = parseImportedEntities(
+              `arcgis_layer_${t.layerId}.geojson`,
+              JSON.stringify({ type: 'FeatureCollection', features: res.features || [] }),
+              session.username,
+              crs,
+              t.key
+            );
+            allParsed.push(...parsed);
+          } catch {
+            // Couche absente ou vide sur le FeatureServer cible
+          }
+        }
+        onImportEntities(allParsed);
+        onAddLog({
+          direction: 'Senelec → App',
+          status: 'Succès',
+          detail: `Pull ${pulledLayers}/${targetLayers.length} couche(s) (${totalPages} page(s), pageSize=${pageSize}) : ${allParsed.length} objet(s) importé(s).`,
+        });
+        onToast(`${allParsed.length} objet(s) importé(s) sur ${pulledLayers} couche(s) (${totalPages} pages).`, 'success');
       } else if (op === 'push') {
         const exportable = getExportEntities();
         let totalAdds = 0;

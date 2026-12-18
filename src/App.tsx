@@ -71,7 +71,7 @@ import {
   splitPolylineAtPoint,
 } from './domain/engineering';
 import { evaluateQualityReport } from './domain/qualityRules';
-import { createSeedWorkspace } from './domain/seed';
+import { createEmptyWorkspace, createSeedWorkspace } from './domain/seed';
 import { DEFAULT_SMART_FORMS, mergeArcGisLayerDomains, type SmartFormSchema } from './domain/smartForms';
 import type {
   AnomalyCircuitId,
@@ -80,9 +80,11 @@ import type {
   DailyReviewStatus,
   DelegationCode,
   FieldPhoto,
+  HseLogEntry,
   NetworkEntity,
   ObjectTypeKey,
   RoleId,
+  SyncConflict,
   SyncQueueItem,
   UserSession,
   WorkspaceState,
@@ -107,6 +109,29 @@ const ALLOW_OFFLINE_DEMO = Boolean(
   import.meta.env?.DEV ||
   (import.meta as unknown as { env?: Record<string, string | undefined> })?.env?.VITE_ENABLE_DEMO_SESSION === 'true'
 );
+
+const createDefaultWorkspace = (): WorkspaceState =>
+  ALLOW_OFFLINE_DEMO ? createSeedWorkspace() : createEmptyWorkspace();
+
+function isHseValidToday(hse: WorkspaceState['hse']): boolean {
+  if (!hse?.validated || !hse.validatedAt) return false;
+  return String(hse.validatedAt).slice(0, 10) === new Date().toISOString().slice(0, 10);
+}
+
+function mergeByIdClient<T extends { id: string; updatedAt?: string; createdAt?: string; timestamp?: string; validatedAt?: string }>(
+  local: T[],
+  remote: T[]
+): T[] {
+  const map = new Map<string, T>();
+  for (const item of local) map.set(item.id, item);
+  for (const item of remote) {
+    const cur = map.get(item.id);
+    const curTs = cur?.updatedAt || cur?.createdAt || cur?.timestamp || cur?.validatedAt || '';
+    const inTs = item.updatedAt || item.createdAt || item.timestamp || item.validatedAt || '';
+    if (!cur || !curTs || inTs >= curTs) map.set(item.id, item);
+  }
+  return Array.from(map.values());
+}
 
 const ROLE_ICONS: Record<RoleId, React.ComponentType<{ className?: string }>> = {
   poste: Zap,
@@ -134,7 +159,7 @@ export default function App() {
   const [hydrated, setHydrated] = useState(false);
   const [storageEngine, setStorageEngine] = useState('IndexedDB v2');
   const [storageBytes, setStorageBytes] = useState(0);
-  const [ws, setWs] = useState<WorkspaceState>(() => createSeedWorkspace());
+  const [ws, setWs] = useState<WorkspaceState>(() => createDefaultWorkspace());
   const [smartForms, setSmartForms] = useState<Record<ObjectTypeKey, SmartFormSchema>>(DEFAULT_SMART_FORMS);
   const [encryptionPassphrase, setEncryptionPassphrase] = useState('');
   const [vaultLocked, setVaultLocked] = useState(false);
@@ -142,7 +167,7 @@ export default function App() {
   const [unlockError, setUnlockError] = useState('');
   const [mdmAllowExport, setMdmAllowExport] = useState<boolean | null>(null);
   const [syncIssues, setSyncIssues] = useState<{
-    conflicts: { id: string; serial: string; existingEntityId: string; delegation: string }[];
+    conflicts: SyncConflict[];
     rejected: { id: string; reason: string }[];
   } | null>(null);
 
@@ -150,7 +175,13 @@ export default function App() {
   const [session, setSession] = useState<UserSession | null>(() => {
     try {
       const saved = typeof localStorage !== 'undefined' ? localStorage.getItem('rgcs_session_v2') : null;
-      if (saved) return JSON.parse(saved) as UserSession;
+      if (saved) {
+        const parsed = JSON.parse(saved) as UserSession;
+        if (!ALLOW_OFFLINE_DEMO && (parsed.mode !== 'BACKEND' || !parsed.token || !parsed.charterAccepted)) {
+          return null;
+        }
+        return parsed;
+      }
     } catch { /* ignore */ }
     if (!ALLOW_OFFLINE_DEMO) return null;
     return {
@@ -242,9 +273,10 @@ export default function App() {
         setVaultLocked(true);
         return;
       }
-      if (data && Array.isArray(data.entities) && data.entities.length > 0) {
-        const seed = createSeedWorkspace();
-        setWs({ ...seed, ...data });
+      if (data && Array.isArray(data.entities)) {
+        if (data.entities.length > 0 || !ALLOW_OFFLINE_DEMO) {
+          setWs({ ...createEmptyWorkspace(), ...data });
+        }
       }
       setHydrated(true);
     });
@@ -282,7 +314,7 @@ export default function App() {
         }
         if (cfg.remoteWipe) {
           await wipeAllLocalData();
-          setWs(createSeedWorkspace());
+          setWs(createEmptyWorkspace());
           setSession(null);
           showToast('Effacement local exécuté sur ordre MDM (app_restrictions).', 'error');
         }
@@ -308,7 +340,7 @@ export default function App() {
         if (st.wipeRequired) {
           await wipeAllLocalData();
           await apiClient.ackMdmWipe(activeSession.token!, deviceId).catch(() => {});
-          setWs(createSeedWorkspace());
+          setWs(createEmptyWorkspace());
           setSession(null);
           showToast(`Ordre d'effacement MDM exécuté : ${st.reason || 'sécurité'}.`, 'error');
         }
@@ -359,8 +391,8 @@ export default function App() {
     setFlyTarget({ lat, lon, zoom, ts: Date.now() });
   }, []);
 
-  // Récupération (Pull) depuis le serveur backend avec fusion non destructive (préserve dirtyIds locaux)
-  const handlePullServer = useCallback(async (overrideToken?: string, silentIfEmpty = false) => {
+  // Récupération (Pull) depuis le serveur backend avec fusion non destructive (préserve dirtyIds locaux sauf forceIds)
+  const handlePullServer = useCallback(async (overrideToken?: string, silentIfEmpty = false, forceIds?: Set<string>) => {
     const tok = overrideToken || activeSession.token;
     if (!tok) {
       if (!silentIfEmpty) showToast('Connectez-vous au backend JWT pour récupérer les données serveur.', 'info');
@@ -370,19 +402,25 @@ export default function App() {
     try {
       const remote = await apiClient.pullWorkspace(tok) as {
         entities?: NetworkEntity[];
-        photos?: FieldPhoto[];
+        photos?: FieldPhoto[] | Record<string, FieldPhoto>;
         anomalies?: AnomalyRecord[];
         reserves?: WorkspaceState['reserves'];
         risks?: WorkspaceState['risks'];
+        hseLogs?: HseLogEntry[];
         n1Validations?: WorkspaceState['n1Validations'];
         receptions?: WorkspaceState['receptions'];
         qualityConfig?: WorkspaceState['qualityConfig'] | null;
         serverTime?: string;
       };
       const remoteEntities = Array.isArray(remote.entities) ? remote.entities : [];
-      if (silentIfEmpty && remoteEntities.length === 0) return;
+      const remotePhotos: FieldPhoto[] = Array.isArray(remote.photos)
+        ? remote.photos
+        : remote.photos && typeof remote.photos === 'object'
+          ? Object.values(remote.photos)
+          : [];
+      const remoteHseLogs = Array.isArray(remote.hseLogs) ? remote.hseLogs : [];
+      if (silentIfEmpty && remoteEntities.length === 0 && remoteHseLogs.length === 0) return;
 
-      let mergedCount = 0;
       setWs((prev) => {
         const dirtySet = new Set(prev.dirtyIds || []);
         const deletedSet = new Set(prev.deletedIds || []);
@@ -390,30 +428,35 @@ export default function App() {
         for (const re of remoteEntities) {
           if (deletedSet.has(re.id)) continue;
           const local = map.get(re.id);
-          if (!local || (!dirtySet.has(re.id) && (re.version || 0) >= (local.version || 0))) {
+          const isForced = Boolean(forceIds?.has(re.id));
+          if (!local || isForced || (!dirtySet.has(re.id) && (re.version || 0) >= (local.version || 0))) {
             map.set(re.id, re);
-            mergedCount += 1;
           }
         }
         const nextPhotos = { ...prev.photos };
-        for (const rp of Array.isArray(remote.photos) ? remote.photos : []) {
+        for (const rp of remotePhotos) {
+          if (!rp?.id) continue;
           const cur = nextPhotos[rp.id];
-          nextPhotos[rp.id] = cur ? { ...rp, ...cur, remoteUrl: `/api/photos/${encodeURIComponent(rp.id)}` } : { ...rp, remoteUrl: `/api/photos/${encodeURIComponent(rp.id)}` };
+          nextPhotos[rp.id] = cur
+            ? { ...rp, ...cur, remoteUrl: rp.remoteUrl || `/api/photos/${encodeURIComponent(rp.id)}` }
+            : { ...rp, remoteUrl: rp.remoteUrl || `/api/photos/${encodeURIComponent(rp.id)}` };
         }
         return {
           ...prev,
           entities: Array.from(map.values()),
+          dirtyIds: forceIds ? (prev.dirtyIds || []).filter((id) => !forceIds.has(id)) : prev.dirtyIds,
           photos: nextPhotos,
-          anomalies: Array.isArray(remote.anomalies) && remote.anomalies.length ? remote.anomalies : prev.anomalies,
-          reserves: Array.isArray(remote.reserves) && remote.reserves.length ? remote.reserves : prev.reserves,
-          risks: Array.isArray(remote.risks) && remote.risks.length ? remote.risks : prev.risks,
+          anomalies: mergeByIdClient(prev.anomalies, Array.isArray(remote.anomalies) ? remote.anomalies : []),
+          reserves: mergeByIdClient(prev.reserves, Array.isArray(remote.reserves) ? remote.reserves : []),
+          risks: mergeByIdClient(prev.risks, Array.isArray(remote.risks) ? remote.risks : []),
+          hseLogs: mergeByIdClient(prev.hseLogs || [], remoteHseLogs),
           n1Validations: { ...prev.n1Validations, ...(remote.n1Validations || {}) },
           receptions: { ...prev.receptions, ...(remote.receptions || {}) },
           qualityConfig: remote.qualityConfig || prev.qualityConfig,
           lastSyncAt: remote.serverTime || prev.lastSyncAt,
         };
       });
-      showToast(`Pull serveur OK : ${mergedCount} objet(s) fusionné(s).`, 'success');
+      showToast(`Pull serveur OK : ${remoteEntities.length} objet(s), ${remotePhotos.length} photo(s) reçus.`, 'success');
     } catch (e) {
       if (!silentIfEmpty) showToast(`Erreur pull serveur : ${(e as Error).message}`, 'error');
     } finally {
@@ -437,6 +480,7 @@ export default function App() {
       // 1. Upload des photos binaires non encore synchronisées (remoteUrl absent)
       let uploadedPhotos = 0;
       const uploadedMap: Record<string, string> = {};
+      const failedPhotoIds = new Set<string>();
       for (const ph of Object.values(ws.photos)) {
         if (ph.remoteUrl) continue;
         let b64 = '';
@@ -461,7 +505,8 @@ export default function App() {
           uploadedMap[ph.id] = up.remoteUrl;
           uploadedPhotos += 1;
         } catch {
-          // Photo conservée localement pour la prochaine tentative
+          // Photo conservée localement et maintenue en file d'attente pour la prochaine tentative
+          failedPhotoIds.add(ph.id);
         }
       }
 
@@ -478,6 +523,7 @@ export default function App() {
         anomalies: ws.anomalies,
         reserves: ws.reserves,
         risks: ws.risks,
+        hse: ws.hse.validated ? ws.hse : undefined,
         receptions: ws.receptions,
         n1Validations: ws.n1Validations,
         qualityConfig: ws.qualityConfig,
@@ -486,20 +532,26 @@ export default function App() {
 
       const rejectedIds = new Set((res.rejected || []).map((r) => r.id));
       const conflictIds = new Set((res.conflicts || []).map((c) => c.id));
-      const failedIds = new Set([...rejectedIds, ...conflictIds]);
+      const pendingEntityIds = new Set([...rejectedIds, ...conflictIds]);
+      const failedQueueTargets = new Set([...pendingEntityIds, ...failedPhotoIds]);
+      const serverVersions = res.versions || {};
 
       setWs((prev) => {
         const nextPhotos = { ...prev.photos };
         for (const [pid, url] of Object.entries(uploadedMap)) {
           if (nextPhotos[pid]) nextPhotos[pid] = { ...nextPhotos[pid], remoteUrl: url };
         }
+        const nextEntities = Object.keys(serverVersions).length
+          ? prev.entities.map((e) => (serverVersions[e.id] !== undefined ? { ...e, version: serverVersions[e.id] } : e))
+          : prev.entities;
         return {
           ...prev,
+          entities: nextEntities,
           photos: nextPhotos,
-          deletedIds: [],
-          dirtyIds: Array.from(rejectedIds),
+          deletedIds: pendingDeletes.filter((id) => rejectedIds.has(id)),
+          dirtyIds: Array.from(pendingEntityIds),
           syncQueue: prev.syncQueue
-            .filter((item) => failedIds.has(item.target))
+            .filter((item) => failedQueueTargets.has(item.target))
             .map((item) => ({ ...item, status: 'FAILED' as const })),
           lastSyncAt: res.serverTime,
         };
@@ -515,9 +567,9 @@ export default function App() {
       const bf = await apiClient.fetchBloomFilter(tok).catch(() => null);
       if (bf) setBloomFilter(SerialBloomFilter.deserialize(bf));
 
-      const hasIssues = res.conflicts.length > 0 || res.rejected.length > 0;
+      const hasIssues = res.conflicts.length > 0 || res.rejected.length > 0 || failedPhotoIds.size > 0;
       showToast(
-        `Synchro : ${res.accepted} objet(s), ${uploadedPhotos} photo(s), ${res.deleted} suppr.${hasIssues ? ` · ${res.conflicts.length} conflit(s), ${res.rejected.length} rejet(s)` : ''}.`,
+        `Synchro : ${res.accepted} objet(s), ${uploadedPhotos} photo(s), ${res.deleted} suppr.${hasIssues ? ` · ${res.conflicts.length} conflit(s), ${res.rejected.length} rejet(s)${failedPhotoIds.size ? `, ${failedPhotoIds.size} photo(s) en échec` : ''}` : ''}.`,
         hasIssues ? 'error' : 'success'
       );
     } catch (e) {
@@ -599,6 +651,15 @@ export default function App() {
 
   const handleSaveCapture = () => {
     if (!captureForm) return;
+    if (
+      (activeRole === 'poste' || activeRole === 'depart') &&
+      ws.qualityConfig.enforceHseBeforeCapture !== false &&
+      !isHseValidToday(ws.hse)
+    ) {
+      setShowHseModal(true);
+      showToast('Saisie bloquée : validez la checklist HSE journalière avant la collecte terrain (§7.4).', 'error');
+      return;
+    }
     if (!canEditUnderPoste(captureForm.parentId || null)) return;
     const phoneField = findPhoneViolationInEntity({ label: captureForm.label, attrs: captureForm.attrs });
     if (phoneField) {
@@ -944,8 +1005,8 @@ export default function App() {
             <Radio className={`w-3.5 h-3.5 ${(liveGps?.precisionM ?? gnssFallbackM) <= 5 ? 'text-emerald-400' : 'text-red-400'}`} />
             GNSS : ±{(liveGps?.precisionM ?? gnssFallbackM).toFixed(1)} m ({liveGps ? liveGps.source : 'simulé'})
           </button>
-          <button type="button" onClick={() => setShowHseModal(true)} className={`px-2 py-0.5 rounded font-bold flex items-center gap-1 ${ws.hse.validated ? 'bg-emerald-600 text-white' : 'bg-amber-500 text-slate-950'}`}>
-            <HardHat className="w-3 h-3" /> HSE : {ws.hse.validated ? 'Validé' : 'À valider'}
+          <button type="button" onClick={() => setShowHseModal(true)} className={`px-2 py-0.5 rounded font-bold flex items-center gap-1 ${isHseValidToday(ws.hse) ? 'bg-emerald-600 text-white' : 'bg-amber-500 text-slate-950'}`}>
+            <HardHat className="w-3 h-3" /> HSE : {isHseValidToday(ws.hse) ? 'Validé' : 'À valider'}
           </button>
           <span className="flex items-center gap-1 text-slate-300">
             {ws.enforceOnePosteAtATime && ws.activeLockedPosteId ? <Lock className="w-3 h-3 text-amber-300" /> : <Unlock className="w-3 h-3 text-slate-400" />}
@@ -957,9 +1018,11 @@ export default function App() {
           <span className={backendReachable ? 'text-emerald-400 font-bold' : 'text-amber-300'}>
             API : {backendReachable ? (activeSession.mode === 'BACKEND' ? 'JWT connecté' : 'En ligne') : 'Hors-ligne'}
           </span>
-          <button type="button" onClick={() => { setWs(createSeedWorkspace()); showToast('Jeu de données démo réinitialisé.', 'info'); }} className="hover:text-white flex items-center gap-1" title="Réinitialiser la démo">
-            <RotateCcw className="w-3 h-3" /> Reset
-          </button>
+          {ALLOW_OFFLINE_DEMO && (
+            <button type="button" onClick={() => { setWs(createSeedWorkspace()); showToast('Jeu de données démo réinitialisé.', 'info'); }} className="hover:text-white flex items-center gap-1" title="Réinitialiser la démo">
+              <RotateCcw className="w-3 h-3" /> Reset
+            </button>
+          )}
         </div>
       </div>
 
@@ -969,12 +1032,33 @@ export default function App() {
           <div className="space-y-1 max-h-24 overflow-y-auto">
             <div className="font-extrabold flex items-center gap-1.5">
               <AlertOctagon className="w-3.5 h-3.5 text-red-600" />
-              Synchronisation incomplète : {syncIssues.conflicts.length} conflit(s) de numéro de série, {syncIssues.rejected.length} rejet(s) serveur
+              Synchronisation incomplète : {syncIssues.conflicts.length} conflit(s), {syncIssues.rejected.length} rejet(s) serveur
             </div>
-            {syncIssues.conflicts.map((c) => (
-              <div key={`${c.id}-${c.serial}`} className="flex items-center gap-2">
+            {syncIssues.conflicts.map((c, idx) => (
+              <div key={`${c.id}-${c.kind || 'SERIAL'}-${c.serial || idx}`} className="flex items-center gap-2">
                 <button type="button" onClick={() => { setSelectedEntityId(c.id); const e = indexes.entityMap.get(c.id); if (e) flyTo(e.lat, e.lon, 18); }} className="font-mono underline font-bold">{c.id}</button>
-                <span>Série <strong className="font-mono">{c.serial}</strong> déjà présente sur {c.existingEntityId} ({c.delegation})</span>
+                {c.kind === 'VERSION' ? (
+                  <span>
+                    {c.reason || `Version locale v${c.clientVersion} obsolète (serveur v${c.serverVersion}).`}{' '}
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const vIds = new Set(syncIssues.conflicts.filter((x) => x.kind === 'VERSION').map((x) => x.id));
+                        await handlePullServer(undefined, false, vIds);
+                        setSyncIssues((cur) => {
+                          if (!cur) return null;
+                          const rem = cur.conflicts.filter((x) => x.kind !== 'VERSION');
+                          return rem.length || cur.rejected.length ? { ...cur, conflicts: rem } : null;
+                        });
+                      }}
+                      className="underline font-bold"
+                    >
+                      Pull serveur
+                    </button>
+                  </span>
+                ) : (
+                  <span>Série <strong className="font-mono">{c.serial}</strong> déjà présente sur {c.existingEntityId} ({c.delegation})</span>
+                )}
               </div>
             ))}
             {syncIssues.rejected.map((r) => (
@@ -1504,10 +1588,12 @@ export default function App() {
                 type="button"
                 disabled={!hseAllChecked}
                 onClick={() => {
-                  setWs((p) => ({ ...p, hse: { ...p.hse, validated: true, validatedAt: new Date().toISOString() } }));
-                  appendAuditLocal('HSE_VALIDATED', 'EQUIPE', ws.hse.equipeCode, 'Checklist HSE journalière validée.');
+                  const nowIso = new Date().toISOString();
+                  setWs((p) => ({ ...p, hse: { ...p.hse, validated: true, validatedAt: nowIso } }));
+                  appendAuditLocal('HSE_VALIDATED', 'EQUIPE', ws.hse.equipeCode || activeSession.username, 'Checklist HSE journalière validée.');
+                  enqueueSync('HSE', 'HSE', `HSE validée (${ws.hse.equipeCode || activeSession.username})`);
                   setShowHseModal(false);
-                  showToast('Checklist HSE validée.', 'success');
+                  showToast('Checklist HSE validée et mise en file de synchronisation.', 'success');
                 }}
                 className="px-4 py-2 rounded-lg bg-emerald-600 disabled:opacity-40 text-white text-xs font-extrabold flex items-center gap-1"
               >
@@ -1599,7 +1685,7 @@ export default function App() {
                 return;
               }
               setEncryptionPassphrase(unlockInput);
-              setWs({ ...createSeedWorkspace(), ...res.data });
+              setWs({ ...createEmptyWorkspace(), ...res.data });
               setStorageEngine(res.engine);
               setVaultLocked(false);
               setUnlockInput('');
@@ -1639,6 +1725,7 @@ export default function App() {
         onLogout={async () => {
           if (session?.token) await apiClient.logout(session.token).catch(() => {});
           try { localStorage.removeItem('rgcs_session_v2'); } catch { /* ignore */ }
+          setEncryptionPassphrase('');
           setSession(null);
           setShowAuthModal(true);
           showToast('Déconnecté et jeton JWT révoqué.', 'info');
@@ -1689,7 +1776,7 @@ export default function App() {
         onRemoteWipe={async () => {
           await wipeAllLocalData();
           setEncryptionPassphrase('');
-          setWs(createSeedWorkspace());
+          setWs(createEmptyWorkspace());
           if (!ALLOW_OFFLINE_DEMO) setSession(null);
           setShowOfflineModal(false);
           showToast('Effacement local complet exécuté (MDM).', 'info');

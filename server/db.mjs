@@ -306,6 +306,18 @@ export class RgcsDatabase {
     return this.db.prepare(`SELECT * FROM entities ${where} ORDER BY updated_at DESC ${limitSql}`).all(...args).map((r) => this._rowToEntity(r));
   }
 
+  getEntity(id) {
+    if (!id) return null;
+    const row = this.db.prepare('SELECT * FROM entities WHERE id = ?').get(String(id));
+    return row ? this._rowToEntity(row) : null;
+  }
+
+  getReception(posteId) {
+    if (!posteId) return null;
+    const row = this.db.prepare('SELECT payload_json FROM receptions WHERE poste_id = ?').get(String(posteId));
+    return row ? JSON.parse(row.payload_json) : null;
+  }
+
   upsertEntity(e, actor) {
     const now = new Date().toISOString();
     const existing = this.db.prepare('SELECT version, created_at, created_by FROM entities WHERE id = ?').get(e.id);
@@ -333,12 +345,15 @@ export class RgcsDatabase {
         e.photoRejected ? 1 : 0, e.photoRejectReason ?? null, nextVersion, JSON.stringify(e.attrs || {})
       );
 
-    if (e.type === 'COMPTEUR' && e.attrs?.numeroSerie) {
-      const serial = String(e.attrs.numeroSerie).trim().toUpperCase();
-      if (serial) {
-        this.db
-          .prepare('INSERT OR REPLACE INTO serial_index (serial, entity_id, delegation, updated_at) VALUES (?, ?, ?, ?)')
-          .run(serial, e.id, e.delegation || 'Dakar', now);
+    if (e.type === 'COMPTEUR') {
+      this.db.prepare('DELETE FROM serial_index WHERE entity_id = ?').run(e.id);
+      if (e.attrs?.numeroSerie) {
+        const serial = String(e.attrs.numeroSerie).trim().toUpperCase();
+        if (serial) {
+          this.db
+            .prepare('INSERT OR REPLACE INTO serial_index (serial, entity_id, delegation, updated_at) VALUES (?, ?, ?, ?)')
+            .run(serial, e.id, e.delegation || 'Dakar', now);
+        }
       }
     }
     return nextVersion;
@@ -365,6 +380,16 @@ export class RgcsDatabase {
     this.db
       .prepare('INSERT OR REPLACE INTO photos_meta (id, file_name, captured_at, captured_by, mime_type, size_bytes, lat, lon, arcgis_attachment_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
       .run(meta.id, meta.fileName, meta.capturedAt, meta.capturedBy || null, meta.mimeType, meta.sizeBytes || 0, meta.lat ?? null, meta.lon ?? null, meta.arcgisAttachmentId ?? null);
+  }
+
+  getPhotoAccessInfo(id) {
+    const meta = this.db.prepare('SELECT captured_by FROM photos_meta WHERE id = ?').get(String(id));
+    const delegations = this.db.prepare('SELECT DISTINCT delegation FROM entities WHERE photo_id = ?').all(String(id)).map((r) => r.delegation);
+    return {
+      exists: Boolean(meta),
+      capturedBy: meta?.captured_by || null,
+      delegations,
+    };
   }
 
   listPhotosMeta() {
