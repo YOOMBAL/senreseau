@@ -126,6 +126,79 @@ ALTER TABLE rgcs_entities ADD COLUMN IF NOT EXISTS altitude_m DOUBLE PRECISION;
 ALTER TABLE rgcs_entities ADD COLUMN IF NOT EXISTS coords_z_json JSONB;
 ALTER TABLE rgcs_entities ADD COLUMN IF NOT EXISTS photo_ids_json JSONB;
 ALTER TABLE rgcs_entities ADD COLUMN IF NOT EXISTS terminal_links_json JSONB;
+ALTER TABLE rgcs_entities ADD COLUMN IF NOT EXISTS lat DOUBLE PRECISION;
+ALTER TABLE rgcs_entities ADD COLUMN IF NOT EXISTS lon DOUBLE PRECISION;
+ALTER TABLE rgcs_entities ADD COLUMN IF NOT EXISTS coords_json JSONB;
+
+-- Index composites haute volumétrie (2,3M+ clients, sync delta par curseur, sous-arbres, BBOX)
+CREATE INDEX IF NOT EXISTS idx_rgcs_entities_parent ON rgcs_entities (parent_id);
+CREATE INDEX IF NOT EXISTS idx_rgcs_entities_updated_id ON rgcs_entities (updated_at, id);
+CREATE INDEX IF NOT EXISTS idx_rgcs_entities_del_updated_id ON rgcs_entities (delegation, updated_at, id);
+CREATE INDEX IF NOT EXISTS idx_rgcs_entities_photo ON rgcs_entities (photo_id) WHERE photo_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_rgcs_entities_del_lat_lon ON rgcs_entities (delegation, lat, lon);
+
+CREATE TABLE IF NOT EXISTS rgcs_serial_index (
+  serial TEXT PRIMARY KEY,
+  entity_id TEXT NOT NULL,
+  delegation TEXT NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_rgcs_serial_entity ON rgcs_serial_index (entity_id);
+CREATE INDEX IF NOT EXISTS idx_rgcs_serial_deleg ON rgcs_serial_index (delegation);
+
+CREATE TABLE IF NOT EXISTS rgcs_entity_photos (
+  photo_id TEXT NOT NULL,
+  entity_id TEXT NOT NULL,
+  delegation TEXT NOT NULL,
+  PRIMARY KEY (photo_id, entity_id)
+);
+CREATE INDEX IF NOT EXISTS idx_rgcs_entity_photos_entity ON rgcs_entity_photos (entity_id);
+
+CREATE TABLE IF NOT EXISTS rgcs_revoked_jtis (
+  jti TEXT PRIMARY KEY,
+  expires_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rgcs_revoked_jtis_exp ON rgcs_revoked_jtis (expires_at);
+
+CREATE TABLE IF NOT EXISTS rgcs_anomalies (
+  id TEXT PRIMARY KEY,
+  delegation TEXT,
+  entity_id TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  payload_json JSONB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rgcs_anomalies_del ON rgcs_anomalies (delegation);
+CREATE INDEX IF NOT EXISTS idx_rgcs_anomalies_ent ON rgcs_anomalies (entity_id);
+
+CREATE TABLE IF NOT EXISTS rgcs_reserves (
+  id TEXT PRIMARY KEY,
+  delegation TEXT,
+  poste_id TEXT,
+  statut TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  payload_json JSONB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rgcs_reserves_del ON rgcs_reserves (delegation);
+CREATE INDEX IF NOT EXISTS idx_rgcs_reserves_poste ON rgcs_reserves (poste_id);
+
+CREATE TABLE IF NOT EXISTS rgcs_risks (
+  id TEXT PRIMARY KEY,
+  delegation TEXT,
+  statut TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  payload_json JSONB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rgcs_risks_del ON rgcs_risks (delegation);
+
+CREATE TABLE IF NOT EXISTS rgcs_hse_logs (
+  id TEXT PRIMARY KEY,
+  delegation TEXT,
+  log_date TEXT,
+  username TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  payload_json JSONB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rgcs_hse_del_date ON rgcs_hse_logs (delegation, log_date);
 
 CREATE TABLE IF NOT EXISTS rgcs_workforce_assignments (
   id TEXT PRIMARY KEY,
@@ -140,11 +213,15 @@ CREATE TABLE IF NOT EXISTS rgcs_workforce_assignments (
   due_date DATE,
   notes TEXT,
   geom geometry(Point, 4326),
+  payload_json JSONB,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   created_by TEXT NOT NULL,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_by TEXT NOT NULL
 );
+ALTER TABLE rgcs_workforce_assignments ADD COLUMN IF NOT EXISTS payload_json JSONB;
+CREATE INDEX IF NOT EXISTS idx_rgcs_wf_del_status ON rgcs_workforce_assignments (delegation, status);
+CREATE INDEX IF NOT EXISTS idx_rgcs_wf_assigned ON rgcs_workforce_assignments (assigned_to);
 
 CREATE TABLE IF NOT EXISTS rgcs_crm_h2mc (
   id TEXT PRIMARY KEY,
@@ -160,6 +237,8 @@ CREATE TABLE IF NOT EXISTS rgcs_crm_h2mc (
   imported_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   imported_by TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_rgcs_crm_del_serial ON rgcs_crm_h2mc (delegation, numero_compteur);
+CREATE INDEX IF NOT EXISTS idx_rgcs_crm_police ON rgcs_crm_h2mc (police_abonnement);
 
 -- Vue dédiée au serveur de tuiles vectorielles Martin (MVT)
 CREATE OR REPLACE VIEW v_rgcs_tiles AS

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertOctagon,
   AlertTriangle,
@@ -116,6 +116,7 @@ import {
   dataUrlToBase64,
   getPhotoBlob,
   loadWorkspaceNormalized,
+  purgeSyncedPhotoBlobs,
   saveWorkspaceNormalized,
   wipeAllLocalData,
 } from './storage/normalizedDb';
@@ -235,6 +236,9 @@ export default function App() {
   const [adminTab, setAdminTab] = useState<'copil' | 'arcgis' | 'workforce' | 'crm'>('copil');
   const [isOnline, setIsOnline] = useState(true);
   const [isSyncing, setIsSyncing] = useState(false);
+  const [syncProgress, setSyncProgress] = useState<string | null>(null);
+  const [posteVisibleCount, setPosteVisibleCount] = useState(100);
+  const bloomEtagRef = useRef<string | null>(null);
   const [gnssFallbackM, setGnssFallbackM] = useState(2.1);
   const [liveGps, setLiveGps] = useState<LiveGpsReading | null>(null);
   liveGpsRef.current = liveGps;
@@ -311,7 +315,7 @@ export default function App() {
         setStorageEngine(engine);
         setStorageBytes(bytes);
       });
-    }, 350);
+    }, 700);
     return () => window.clearTimeout(t);
   }, [hydrated, vaultLocked, ws, encryptionPassphrase]);
 
@@ -349,12 +353,18 @@ export default function App() {
     return () => { stop?.(); };
   }, [showToast]);
 
-  // Vérification MDM remote wipe & téléchargement filtre de Bloom à la connexion JWT
+  const refreshBloomFilter = useCallback(async (tok: string) => {
+    const res = await apiClient.fetchBloomFilterConditional(tok, bloomEtagRef.current);
+    if (!res.notModified) {
+      bloomEtagRef.current = res.etag;
+      setBloomFilter(SerialBloomFilter.deserialize(res.data));
+    }
+  }, []);
+
+  // Vérification MDM remote wipe & téléchargement filtre de Bloom (ETag 304) à la connexion JWT
   useEffect(() => {
     if (!activeSession.token) return;
-    apiClient.fetchBloomFilter(activeSession.token)
-      .then((b) => setBloomFilter(SerialBloomFilter.deserialize(b)))
-      .catch(() => {});
+    refreshBloomFilter(activeSession.token).catch(() => {});
     apiClient.getMdmStatus(activeSession.token, deviceId)
       .then(async (st) => {
         if (st.wipeRequired) {
@@ -366,7 +376,7 @@ export default function App() {
         }
       })
       .catch(() => {});
-  }, [activeSession.token, deviceId, showToast]);
+  }, [activeSession.token, deviceId, showToast, refreshBloomFilter]);
 
   useEffect(() => { setLayoutTick((t) => t + 1); }, [activeRole, panelOpen, selectedEntityId, captureForm, showHseModal, showOfflineModal]);
 
@@ -411,41 +421,78 @@ export default function App() {
     setFlyTarget({ lat, lon, zoom, ts: Date.now() });
   }, []);
 
-  // Récupération (Pull) depuis le serveur backend avec fusion non destructive (préserve dirtyIds locaux sauf forceIds)
-  const handlePullServer = useCallback(async (overrideToken?: string, silentIfEmpty = false, forceIds?: Set<string>) => {
+  // Récupération (Pull) paginée/delta/scopée par poste avec fusion non destructive (2 000 objets/page)
+  const handlePullServer = useCallback(async (overrideToken?: string, silentIfEmpty = false, forceIds?: Set<string>, options?: { posteId?: string; full?: boolean }) => {
     const tok = overrideToken || activeSession.token;
     if (!tok) {
       if (!silentIfEmpty) showToast('Connectez-vous au backend JWT pour récupérer les données serveur.', 'info');
       return;
     }
     setIsSyncing(true);
+    setSyncProgress('Pull…');
     try {
-      const remote = await apiClient.pullWorkspace(tok) as {
+      type PullPayload = {
         entities?: NetworkEntity[];
         photos?: FieldPhoto[] | Record<string, FieldPhoto>;
         anomalies?: AnomalyRecord[];
         reserves?: WorkspaceState['reserves'];
         risks?: WorkspaceState['risks'];
         hseLogs?: HseLogEntry[];
+        assignments?: WorkforceAssignment[];
+        crmRecords?: CrmSubscriberRecord[];
         n1Validations?: WorkspaceState['n1Validations'];
         receptions?: WorkspaceState['receptions'];
         qualityConfig?: WorkspaceState['qualityConfig'] | null;
+        meta?: { totalEntities?: number; hasMore?: boolean; nextCursor?: string | null };
         serverTime?: string;
       };
-      const remoteEntities = Array.isArray(remote.entities) ? remote.entities : [];
-      const remotePhotos: FieldPhoto[] = Array.isArray(remote.photos)
-        ? remote.photos
-        : remote.photos && typeof remote.photos === 'object'
-          ? Object.values(remote.photos)
-          : [];
-      const remoteHseLogs = Array.isArray(remote.hseLogs) ? remote.hseLogs : [];
-      if (silentIfEmpty && remoteEntities.length === 0 && remoteHseLogs.length === 0) return;
+      const targetPosteId = options?.posteId || (ws.enforceOnePosteAtATime && ws.activeLockedPosteId && !options?.full ? ws.activeLockedPosteId : undefined);
+      const isDelta = !options?.full && !forceIds?.size && !targetPosteId && Boolean(ws.lastSyncAt && ws.entities.length > 0);
+      const allRemoteEntities: NetworkEntity[] = [];
+      const allRemotePhotos: FieldPhoto[] = [];
+      let firstPage: PullPayload = {};
+      let cursor: string | undefined;
+      let pageNum = 0;
+      const PAGE_LIMIT = 2000;
+      const MAX_PAGES = 250; // jusqu'à 500 000 objets si un admin tire toute sa délégation
+
+      while (pageNum < MAX_PAGES) {
+        pageNum += 1;
+        const page = await apiClient.pullWorkspace(tok, {
+          paginated: true,
+          limit: PAGE_LIMIT,
+          cursor,
+          since: isDelta ? ws.lastSyncAt || undefined : undefined,
+          posteId: targetPosteId,
+          includeMeta: pageNum === 1,
+          includeCrm: pageNum === 1,
+        }) as PullPayload;
+        if (pageNum === 1) firstPage = page;
+        const ents = Array.isArray(page.entities) ? page.entities : [];
+        allRemoteEntities.push(...ents);
+        const phs = Array.isArray(page.photos)
+          ? page.photos
+          : page.photos && typeof page.photos === 'object'
+            ? Object.values(page.photos)
+            : [];
+        allRemotePhotos.push(...phs);
+        const total = firstPage.meta?.totalEntities;
+        if (total && total > PAGE_LIMIT) {
+          setSyncProgress(`Pull ${allRemoteEntities.length.toLocaleString('fr-FR')} / ${total.toLocaleString('fr-FR')}…`);
+        }
+        if (!page.meta?.hasMore || !page.meta?.nextCursor) break;
+        cursor = page.meta.nextCursor;
+        await new Promise((r) => window.setTimeout(r, 0));
+      }
+
+      const remoteHseLogs = Array.isArray(firstPage.hseLogs) ? firstPage.hseLogs : [];
+      if (silentIfEmpty && allRemoteEntities.length === 0 && remoteHseLogs.length === 0) return;
 
       setWs((prev) => {
         const dirtySet = new Set(prev.dirtyIds || []);
         const deletedSet = new Set(prev.deletedIds || []);
         const map = new Map(prev.entities.map((e) => [e.id, e]));
-        for (const re of remoteEntities) {
+        for (const re of allRemoteEntities) {
           if (deletedSet.has(re.id)) continue;
           const local = map.get(re.id);
           const isForced = Boolean(forceIds?.has(re.id));
@@ -454,7 +501,7 @@ export default function App() {
           }
         }
         const nextPhotos = { ...prev.photos };
-        for (const rp of remotePhotos) {
+        for (const rp of allRemotePhotos) {
           if (!rp?.id) continue;
           const cur = nextPhotos[rp.id];
           nextPhotos[rp.id] = cur
@@ -466,29 +513,31 @@ export default function App() {
           entities: Array.from(map.values()),
           dirtyIds: forceIds ? (prev.dirtyIds || []).filter((id) => !forceIds.has(id)) : prev.dirtyIds,
           photos: nextPhotos,
-          anomalies: mergeByIdClient(prev.anomalies, Array.isArray(remote.anomalies) ? remote.anomalies : []),
-          reserves: mergeByIdClient(prev.reserves, Array.isArray(remote.reserves) ? remote.reserves : []),
-          risks: mergeByIdClient(prev.risks, Array.isArray(remote.risks) ? remote.risks : []),
+          anomalies: mergeByIdClient(prev.anomalies, Array.isArray(firstPage.anomalies) ? firstPage.anomalies : []),
+          reserves: mergeByIdClient(prev.reserves, Array.isArray(firstPage.reserves) ? firstPage.reserves : []),
+          risks: mergeByIdClient(prev.risks, Array.isArray(firstPage.risks) ? firstPage.risks : []),
           hseLogs: mergeByIdClient(prev.hseLogs || [], remoteHseLogs),
-          assignments: mergeByIdClient(prev.assignments || [], Array.isArray((remote as { assignments?: WorkforceAssignment[] }).assignments) ? (remote as { assignments?: WorkforceAssignment[] }).assignments! : []),
-          crmRecords: Array.isArray((remote as { crmRecords?: CrmSubscriberRecord[] }).crmRecords) && (remote as { crmRecords?: CrmSubscriberRecord[] }).crmRecords!.length
-            ? mergeByIdClient(prev.crmRecords || [], (remote as { crmRecords?: CrmSubscriberRecord[] }).crmRecords!)
+          assignments: mergeByIdClient(prev.assignments || [], Array.isArray(firstPage.assignments) ? firstPage.assignments : []),
+          crmRecords: Array.isArray(firstPage.crmRecords) && firstPage.crmRecords.length
+            ? mergeByIdClient(prev.crmRecords || [], firstPage.crmRecords)
             : prev.crmRecords,
-          n1Validations: { ...prev.n1Validations, ...(remote.n1Validations || {}) },
-          receptions: { ...prev.receptions, ...(remote.receptions || {}) },
-          qualityConfig: remote.qualityConfig || prev.qualityConfig,
-          lastSyncAt: remote.serverTime || prev.lastSyncAt,
+          n1Validations: { ...prev.n1Validations, ...(firstPage.n1Validations || {}) },
+          receptions: { ...prev.receptions, ...(firstPage.receptions || {}) },
+          qualityConfig: firstPage.qualityConfig || prev.qualityConfig,
+          lastSyncAt: firstPage.serverTime || prev.lastSyncAt,
         };
       });
-      showToast(`Pull serveur OK : ${remoteEntities.length} objet(s), ${remotePhotos.length} photo(s) reçus.`, 'success');
+      const modeLabel = targetPosteId ? `poste ${targetPosteId}` : isDelta ? 'delta' : 'complet';
+      showToast(`Pull ${modeLabel} OK : ${allRemoteEntities.length.toLocaleString('fr-FR')} objet(s), ${allRemotePhotos.length} photo(s) (${pageNum} page${pageNum > 1 ? 's' : ''}).`, 'success');
     } catch (e) {
       if (!silentIfEmpty) showToast(`Erreur pull serveur : ${(e as Error).message}`, 'error');
     } finally {
+      setSyncProgress(null);
       setIsSyncing(false);
     }
-  }, [activeSession.token, showToast]);
+  }, [activeSession.token, showToast, ws.enforceOnePosteAtATime, ws.activeLockedPosteId, ws.lastSyncAt, ws.entities.length]);
 
-  // Synchronisation bidirectionnelle réelle (upload photos binaires + delta entities + deleteIds + conflits + Bloom)
+  // Synchronisation bidirectionnelle haute capacité (upload photos en parallèle ×5 + push par lots de 500 + purge blobs + Bloom ETag)
   const handleSyncNow = async () => {
     if (!isOnline) {
       showToast('Mode hors-ligne actif : les modifications restent dans la file sécurisée.', 'info');
@@ -500,71 +549,115 @@ export default function App() {
     }
     const tok = activeSession.token;
     setIsSyncing(true);
+    setSyncProgress('Préparation…');
     try {
-      // 1. Upload des photos binaires non encore synchronisées (remoteUrl absent)
+      // 1. Upload des photos binaires en parallèle borné (5 simultanées)
+      const pendingPhotos = Object.values(ws.photos).filter((ph) => !ph.remoteUrl);
       let uploadedPhotos = 0;
       const uploadedMap: Record<string, string> = {};
       const failedPhotoIds = new Set<string>();
-      for (const ph of Object.values(ws.photos)) {
-        if (ph.remoteUrl) continue;
-        let b64 = '';
-        if (ph.blobStored) {
-          const blob = await getPhotoBlob(ph.id).catch(() => null);
-          if (blob) b64 = await blobToBase64(blob);
+      const PHOTO_CONCURRENCY = 5;
+      let photoCursor = 0;
+      const uploadWorker = async () => {
+        while (photoCursor < pendingPhotos.length) {
+          const ph = pendingPhotos[photoCursor];
+          photoCursor += 1;
+          let b64 = '';
+          if (ph.blobStored) {
+            const blob = await getPhotoBlob(ph.id).catch(() => null);
+            if (blob) b64 = await blobToBase64(blob);
+          }
+          if (!b64 && ph.dataUrl) b64 = dataUrlToBase64(ph.dataUrl);
+          if (!b64) continue;
+          try {
+            const up = await apiClient.uploadPhoto(tok, {
+              id: ph.id,
+              fileName: ph.fileName,
+              mimeType: ph.mimeType || 'image/jpeg',
+              dataBase64: b64,
+              capturedAt: ph.capturedAt,
+              lat: ph.lat,
+              lon: ph.lon,
+            });
+            uploadedMap[ph.id] = up.remoteUrl;
+            uploadedPhotos += 1;
+            setSyncProgress(`Photos ${uploadedPhotos}/${pendingPhotos.length}…`);
+          } catch {
+            failedPhotoIds.add(ph.id);
+          }
         }
-        if (!b64 && ph.dataUrl) {
-          b64 = dataUrlToBase64(ph.dataUrl);
-        }
-        if (!b64) continue;
-        try {
-          const up = await apiClient.uploadPhoto(tok, {
-            id: ph.id,
-            fileName: ph.fileName,
-            mimeType: ph.mimeType || 'image/jpeg',
-            dataBase64: b64,
-            capturedAt: ph.capturedAt,
-            lat: ph.lat,
-            lon: ph.lon,
-          });
-          uploadedMap[ph.id] = up.remoteUrl;
-          uploadedPhotos += 1;
-        } catch {
-          // Photo conservée localement et maintenue en file d'attente pour la prochaine tentative
-          failedPhotoIds.add(ph.id);
-        }
+      };
+      if (pendingPhotos.length > 0) {
+        setSyncProgress(`Photos 0/${pendingPhotos.length}…`);
+        await Promise.all(Array.from({ length: Math.min(PHOTO_CONCURRENCY, pendingPhotos.length) }, () => uploadWorker()));
       }
 
-      // 2. Push delta (ou complet lors de la toute première synchro)
+      // 2. Push delta par lots de 500 entités (évite les timeouts 4G & payloads géants)
       const dirtySet = new Set(ws.dirtyIds || []);
       const pendingDeletes = ws.deletedIds || [];
       const entitiesToPush = !ws.lastSyncAt
         ? ws.entities
         : ws.entities.filter((e) => dirtySet.has(e.id));
 
-      const res = await apiClient.pushSync(tok, {
-        entities: entitiesToPush,
-        deleteIds: pendingDeletes,
-        anomalies: ws.anomalies,
-        reserves: ws.reserves,
-        risks: ws.risks,
-        hse: ws.hse.validated ? ws.hse : undefined,
-        assignments: ws.assignments || [],
-        receptions: ws.receptions,
-        n1Validations: ws.n1Validations,
-        qualityConfig: ws.qualityConfig,
-        deviceId,
-      });
+      const BATCH_SIZE = 500;
+      const totalBatches = Math.max(1, Math.ceil(entitiesToPush.length / BATCH_SIZE));
+      let totalAccepted = 0;
+      let totalDeleted = 0;
+      const allConflicts: SyncConflict[] = [];
+      const allRejected: { id: string; reason: string }[] = [];
+      const serverVersions: Record<string, number> = {};
+      let lastServerTime = new Date().toISOString();
 
-      const rejectedIds = new Set((res.rejected || []).map((r) => r.id));
-      const conflictIds = new Set((res.conflicts || []).map((c) => c.id));
+      for (let b = 0; b < totalBatches; b += 1) {
+        const chunk = entitiesToPush.slice(b * BATCH_SIZE, (b + 1) * BATCH_SIZE);
+        const isLast = b === totalBatches - 1;
+        if (totalBatches > 1) setSyncProgress(`Envoi lot ${b + 1}/${totalBatches}…`);
+        const res = await apiClient.pushSync(tok, {
+          entities: chunk,
+          deleteIds: b === 0 ? pendingDeletes : [],
+          ...(isLast
+            ? {
+                anomalies: ws.anomalies,
+                reserves: ws.reserves,
+                risks: ws.risks,
+                hse: ws.hse.validated ? ws.hse : undefined,
+                assignments: ws.assignments || [],
+                receptions: ws.receptions,
+                n1Validations: ws.n1Validations,
+                qualityConfig: ws.qualityConfig,
+              }
+            : {}),
+          deviceId,
+        });
+        totalAccepted += res.accepted;
+        totalDeleted += res.deleted;
+        allConflicts.push(...res.conflicts);
+        allRejected.push(...res.rejected);
+        Object.assign(serverVersions, res.versions || {});
+        if (res.serverTime) lastServerTime = res.serverTime;
+      }
+
+      const rejectedIds = new Set(allRejected.map((r) => r.id));
+      const conflictIds = new Set(allConflicts.map((c) => c.id));
       const pendingEntityIds = new Set([...rejectedIds, ...conflictIds]);
       const failedQueueTargets = new Set([...pendingEntityIds, ...failedPhotoIds]);
-      const serverVersions = res.versions || {};
+
+      // Purge automatique des plus anciens blobs photo déjà synchronisés au-delà de 200 (libère le stockage tablette)
+      const allSyncedBlobIds = Object.values(ws.photos)
+        .filter((p) => p.blobStored && (p.remoteUrl || uploadedMap[p.id]))
+        .sort((a, b) => String(a.capturedAt || '').localeCompare(String(b.capturedAt || '')))
+        .map((p) => p.id);
+      const toPurgeIds = allSyncedBlobIds.length > 200 ? allSyncedBlobIds.slice(0, allSyncedBlobIds.length - 200) : [];
+      if (toPurgeIds.length > 0) await purgeSyncedPhotoBlobs(toPurgeIds).catch(() => 0);
+      const purgedSet = new Set(toPurgeIds);
 
       setWs((prev) => {
         const nextPhotos = { ...prev.photos };
         for (const [pid, url] of Object.entries(uploadedMap)) {
           if (nextPhotos[pid]) nextPhotos[pid] = { ...nextPhotos[pid], remoteUrl: url };
+        }
+        for (const pid of purgedSet) {
+          if (nextPhotos[pid]) nextPhotos[pid] = { ...nextPhotos[pid], blobStored: false, dataUrl: undefined };
         }
         const nextEntities = Object.keys(serverVersions).length
           ? prev.entities.map((e) => (serverVersions[e.id] !== undefined ? { ...e, version: serverVersions[e.id] } : e))
@@ -578,28 +671,29 @@ export default function App() {
           syncQueue: prev.syncQueue
             .filter((item) => failedQueueTargets.has(item.target))
             .map((item) => ({ ...item, status: 'FAILED' as const })),
-          lastSyncAt: res.serverTime,
+          lastSyncAt: lastServerTime,
         };
       });
 
-      if (res.conflicts.length > 0 || res.rejected.length > 0) {
-        setSyncIssues({ conflicts: res.conflicts, rejected: res.rejected });
+      if (allConflicts.length > 0 || allRejected.length > 0) {
+        setSyncIssues({ conflicts: allConflicts, rejected: allRejected });
       } else {
         setSyncIssues(null);
       }
 
-      // 3. Rafraîchissement du filtre de Bloom inter-équipes
-      const bf = await apiClient.fetchBloomFilter(tok).catch(() => null);
-      if (bf) setBloomFilter(SerialBloomFilter.deserialize(bf));
+      // 3. Rafraîchissement conditionnel du filtre de Bloom inter-équipes (ETag 304)
+      await refreshBloomFilter(tok).catch(() => {});
 
-      const hasIssues = res.conflicts.length > 0 || res.rejected.length > 0 || failedPhotoIds.size > 0;
+      const hasIssues = allConflicts.length > 0 || allRejected.length > 0 || failedPhotoIds.size > 0;
+      const purgeNote = toPurgeIds.length > 0 ? ` · ${toPurgeIds.length} blob(s) local(aux) purgé(s)` : '';
       showToast(
-        `Synchro : ${res.accepted} objet(s), ${uploadedPhotos} photo(s), ${res.deleted} suppr.${hasIssues ? ` · ${res.conflicts.length} conflit(s), ${res.rejected.length} rejet(s)${failedPhotoIds.size ? `, ${failedPhotoIds.size} photo(s) en échec` : ''}` : ''}.`,
+        `Synchro : ${totalAccepted} objet(s), ${uploadedPhotos} photo(s), ${totalDeleted} suppr.${purgeNote}${hasIssues ? ` · ${allConflicts.length} conflit(s), ${allRejected.length} rejet(s)${failedPhotoIds.size ? `, ${failedPhotoIds.size} photo(s) en échec` : ''}` : ''}.`,
         hasIssues ? 'error' : 'success'
       );
     } catch (e) {
       showToast(`Erreur synchro : ${(e as Error).message}`, 'error');
     } finally {
+      setSyncProgress(null);
       setIsSyncing(false);
     }
   };
@@ -649,7 +743,7 @@ export default function App() {
     for (const f of schema.fields) if (f.defaultValue !== undefined) defaults[f.name] = f.defaultValue;
 
     setCaptureForm({
-      id: generateEntityId(type, delegation, existingIds),
+      id: generateEntityId(type, delegation, existingIds, undefined, deviceId),
       type,
       label: '',
       delegation,
@@ -731,8 +825,8 @@ export default function App() {
     if (captureForm.type === 'COMPTEUR' && actualParentId) {
       const p = indexes.entityMap.get(actualParentId);
       if (p && (p.type === 'SUPPORT_NICHE' || p.type === 'COFFRET')) {
-        const brcId = generateEntityId('BRANCHEMENT', captureForm.delegation, existingIds);
-        const pdlId = generateEntityId('PDL', captureForm.delegation, existingIds);
+        const brcId = generateEntityId('BRANCHEMENT', captureForm.delegation, existingIds, undefined, deviceId);
+        const pdlId = generateEntityId('PDL', captureForm.delegation, existingIds, undefined, deviceId);
         newEntities.push({
           id: brcId, globalId: generateGlobalId(), code: brcId, type: 'BRANCHEMENT',
           label: `Branchement ${brcId}`, delegation: captureForm.delegation, sd: p.sd, parentId: p.id,
@@ -819,7 +913,7 @@ export default function App() {
       const nextPhase = phases[(phases.indexOf(String(captureForm.attrs.phase)) + 1) % 3];
       setCaptureForm((prev) =>
         prev
-          ? { ...prev, id: generateEntityId('COMPTEUR', prev.delegation, nextIds), lat: prev.lat + (Math.random() - 0.5) * 0.00004, lon: prev.lon + (Math.random() - 0.5) * 0.00004, photo: null, photos: [], attrs: { ...prev.attrs, numeroSerie: '', phase: nextPhase, observation: '' } }
+          ? { ...prev, id: generateEntityId('COMPTEUR', prev.delegation, nextIds, undefined, deviceId), lat: prev.lat + (Math.random() - 0.5) * 0.00004, lon: prev.lon + (Math.random() - 0.5) * 0.00004, photo: null, photos: [], attrs: { ...prev.attrs, numeroSerie: '', phase: nextPhase, observation: '' } }
           : null
       );
       showToast(`Rafale #${next} enregistré ! Suivant sur phase ${nextPhase}.`, 'success');
@@ -880,23 +974,24 @@ export default function App() {
     showToast(`Tournée « ${assignment.title} » enregistrée (${assignment.status}).`, 'success');
   };
 
-  const handleImportCrm = async (records: CrmSubscriberRecord[]) => {
+  const handleImportCrm = async (records: CrmSubscriberRecord[], skipServerUpload = false) => {
     setWs((p) => {
       const map = new Map((p.crmRecords || []).map((r) => [r.id, r]));
       for (const r of records) map.set(r.id, r);
-      return { ...p, crmRecords: Array.from(map.values()) };
+      const merged = Array.from(map.values());
+      return { ...p, crmRecords: merged.length > 2000 ? merged.slice(0, 2000) : merged };
     });
-    if (activeSession.token && isOnline) {
+    if (!skipServerUpload && activeSession.token && isOnline) {
       try {
         const res = await apiClient.importCrmRecords(activeSession.token, records);
-        showToast(`Import CRM H2MC synchronisé : ${res.imported} fiche(s) acceptée(s).`, 'success');
+        showToast(`Import CRM H2MC synchronisé : ${res.imported} fiche(s) acceptée(s) (total base : ${res.total.toLocaleString('fr-FR')}).`, 'success');
         return;
       } catch (e) {
         showToast(`Import CRM local OK (serveur : ${(e as Error).message}).`, 'info');
         return;
       }
     }
-    showToast(`Import CRM H2MC local OK : ${records.length} fiche(s).`, 'success');
+    showToast(`Import CRM H2MC OK : ${records.length} fiche(s).`, 'success');
   };
 
   const handleSplitTroncon = (tronconId: string, splitLat?: number, splitLon?: number) => {
@@ -910,7 +1005,7 @@ export default function App() {
       return;
     }
     const now = new Date().toISOString();
-    const newId = generateEntityId('TRONCON_BT', t.delegation, existingIds);
+    const newId = generateEntityId('TRONCON_BT', t.delegation, existingIds, undefined, deviceId);
     const midA: [number, number] = [(res.first[0][0] + res.first[res.first.length - 1][0]) / 2, (res.first[0][1] + res.first[res.first.length - 1][1]) / 2];
     const midB: [number, number] = [(res.second[0][0] + res.second[res.second.length - 1][0]) / 2, (res.second[0][1] + res.second[res.second.length - 1][1]) / 2];
     const second: NetworkEntity = {
@@ -976,15 +1071,24 @@ export default function App() {
     showToast(`${deletedIds.length} objet(s) supprimé(s) sans orphelin (file persistée).`, 'info');
   };
 
+  const deferredPosteSearch = useDeferredValue(posteSearch);
   const postes = useMemo(() => ws.entities.filter((e) => e.type === 'POSTE_HTA_BT'), [ws.entities]);
   const filteredPostes = useMemo(
     () =>
       postes.filter((p) => {
         if (posteDelFilter !== 'Toutes' && p.delegation !== posteDelFilter) return false;
-        if (posteSearch.trim() && !`${p.code} ${p.label} ${p.sd || ''}`.toLowerCase().includes(posteSearch.toLowerCase())) return false;
+        if (deferredPosteSearch.trim() && !`${p.code} ${p.label} ${p.sd || ''}`.toLowerCase().includes(deferredPosteSearch.toLowerCase())) return false;
         return true;
       }),
-    [postes, posteDelFilter, posteSearch]
+    [postes, posteDelFilter, deferredPosteSearch]
+  );
+  const highlightedEntityIds = useMemo(
+    () => (activeTrace ? new Set(activeTrace.visitedIds) : undefined),
+    [activeTrace]
+  );
+  const barrierEntityIds = useMemo(
+    () => (activeTrace ? new Set(activeTrace.barrierIds) : undefined),
+    [activeTrace]
   );
   const selectedPoste = postes.find((p) => p.id === selectedPosteId) || postes[0] || null;
   const departsInDel = useMemo(() => ws.entities.filter((e) => e.type === 'DEPART_BT' && e.delegation === departDelFilter), [ws.entities, departDelFilter]);
@@ -1105,15 +1209,15 @@ export default function App() {
             {isOnline ? <Wifi className="w-3.5 h-3.5" /> : <WifiOff className="w-3.5 h-3.5" />}
           </button>
           {activeSession.token && (
-            <button type="button" onClick={() => handlePullServer()} disabled={isSyncing} className="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-bold flex items-center gap-1" title="Récupérer les dernières données du serveur (Pull)">
+            <button type="button" onClick={(ev) => handlePullServer(undefined, false, undefined, { full: ev.shiftKey })} disabled={isSyncing} className="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-bold flex items-center gap-1" title="Pull delta / poste actif (Maintenir Maj + clic pour pull complet)">
               <DownloadCloud className="w-3.5 h-3.5 text-emerald-400" />
               <span className="hidden lg:inline">Pull</span>
             </button>
           )}
           <button type="button" onClick={handleSyncNow} disabled={isSyncing} className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-bold flex items-center gap-1">
             <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
-            <span className="hidden md:inline">Sync</span>
-            {ws.syncQueue.length > 0 && <span className="px-1.5 py-0.5 rounded-full bg-amber-500 text-black text-[10px] font-extrabold">{ws.syncQueue.length}</span>}
+            <span className="hidden md:inline">{syncProgress || 'Sync'}</span>
+            {!syncProgress && ws.syncQueue.length > 0 && <span className="px-1.5 py-0.5 rounded-full bg-amber-500 text-black text-[10px] font-extrabold">{ws.syncQueue.length}</span>}
           </button>
           <button type="button" onClick={() => setShowAuthModal(true)} className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-xs font-bold flex items-center gap-1.5" title={AUTH_ROLE_LABELS[activeSession.role]}>
             <UserCheck className={`w-3.5 h-3.5 ${activeSession.mode === 'BACKEND' ? 'text-emerald-400' : 'text-amber-300'}`} />
@@ -1235,8 +1339,9 @@ export default function App() {
               crmRecords={ws.crmRecords || []}
               entities={ws.entities}
               actor={activeSession.username}
+              authToken={activeSession.token}
               canImport={['SUPERVISEUR_N1', 'CONTROLEUR_SENELEC', 'ADMIN_SIG'].includes(activeSession.role)}
-              onImportCrm={(recs) => void handleImportCrm(recs)}
+              onImportCrm={(recs, _stats, alreadyUploaded) => void handleImportCrm(recs, alreadyUploaded)}
               onFocusEntity={(ent) => {
                 setSelectedEntityId(ent.id);
                 flyTo(ent.lat, ent.lon, 18);
@@ -1317,7 +1422,7 @@ export default function App() {
                     Mode strict « un poste à la fois » (§2 p. 6)
                   </label>
                   <div className="space-y-1.5">
-                    {filteredPostes.map((p) => {
+                    {filteredPostes.slice(0, posteVisibleCount).map((p) => {
                       const rec = ws.receptions[p.id];
                       const isLocked = ws.activeLockedPosteId === p.id;
                       return (
@@ -1340,6 +1445,15 @@ export default function App() {
                         </div>
                       );
                     })}
+                    {filteredPostes.length > posteVisibleCount && (
+                      <button
+                        type="button"
+                        onClick={() => setPosteVisibleCount((n) => n + 100)}
+                        className="w-full py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-[11px] font-bold text-slate-700"
+                      >
+                        Afficher 100 postes de plus ({posteVisibleCount} / {filteredPostes.length.toLocaleString('fr-FR')})
+                      </button>
+                    )}
                   </div>
                   {selectedPoste && (
                     <div className="rounded-xl border border-slate-200 bg-slate-50 p-2.5 space-y-2">
@@ -1359,7 +1473,7 @@ export default function App() {
                             type="button"
                             onClick={() => {
                               const tbt = ws.entities.find((e) => e.type === 'TABLEAU_BT' && indexes.fkMap.get(e.id)?.ID_POSTE === selectedPoste.id);
-                              const id = generateEntityId('DEPART_BT', selectedPoste.delegation, existingIds);
+                              const id = generateEntityId('DEPART_BT', selectedPoste.delegation, existingIds, undefined, deviceId);
                               const now = new Date().toISOString();
                               const dep: NetworkEntity = {
                                 id, globalId: generateGlobalId(), code: id, type: 'DEPART_BT',
@@ -1530,8 +1644,8 @@ export default function App() {
               onCancelCapture={() => { setCaptureMode(null); setDraftCoords([]); }}
               onSplitTroncon={handleSplitTroncon}
               onUpdateEntityGeometry={handleUpdateEntityGeometry}
-              highlightedEntityIds={activeTrace ? new Set(activeTrace.visitedIds) : undefined}
-              barrierEntityIds={activeTrace ? new Set(activeTrace.barrierIds) : undefined}
+              highlightedEntityIds={highlightedEntityIds}
+              barrierEntityIds={barrierEntityIds}
               onOpenOfflineTiles={() => setShowOfflineModal(true)}
               isOnline={isOnline}
               sunlightMode={sunlightMode}

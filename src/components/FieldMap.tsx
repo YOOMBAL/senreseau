@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import maplibregl from 'maplibre-gl';
@@ -133,11 +133,14 @@ function buildMapLibreStyle(
 
 export function FieldMap(props: FieldMapProps) {
   const {
-    entities, anomalies, selectedEntityId, onSelectEntity, captureMode, draftCoords,
+    entities: rawEntities, anomalies, selectedEntityId, onSelectEntity, captureMode, draftCoords,
     onMapClick, onFinishDraft, onCancelCapture, onSplitTroncon, onUpdateEntityGeometry,
     highlightedEntityIds, barrierEntityIds, onOpenOfflineTiles,
     isOnline, mapViewRef, flyTarget, layoutTick, errorEntityIds, liveGps, pmtilesUrl,
   } = props;
+  const entities = useDeferredValue(rawEntities);
+  const [lfViewportTick, setLfViewportTick] = useState(0);
+  const [lfCulledCount, setLfCulledCount] = useState(0);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mlMapRef = useRef<maplibregl.Map | null>(null);
@@ -565,6 +568,7 @@ export function FieldMap(props: FieldMapProps) {
       }
       if (captureRef.current) handleRawClick(ev.latlng.lat, ev.latlng.lng);
     });
+    map.on('moveend zoomend', () => setLfViewportTick((t) => t + 1));
     const ro = new ResizeObserver(() => map.invalidateSize());
     ro.observe(containerRef.current);
     return () => {
@@ -576,32 +580,45 @@ export function FieldMap(props: FieldMapProps) {
 
   useEffect(() => {
     const grp = lfLayerGroupRef.current;
-    if (!grp || engine !== 'leaflet') return;
+    const map = lfMapRef.current;
+    if (!grp || !map || engine !== 'leaflet') return;
     grp.clearLayers();
+    const bounds = map.getBounds().pad(0.25);
+    const MAX_LEAFLET_POINTS = 2000;
+    const zoom = map.getZoom();
+    let renderedPoints = 0;
+    let culled = 0;
+
+    // Priorité d'affichage : polygones, lignes et postes HTA/BT d'abord, puis points secondaires
+    const deferredPoints: NetworkEntity[] = [];
     for (const e of entities) {
       const def = OBJECT_TYPE_MAP[e.type];
       if (!def) continue;
       const gType = getEntityGeometryType(e);
       const isTraced = Boolean(highlightedEntityIds?.has(e.id));
       const isBarrier = Boolean(barrierEntityIds?.has(e.id));
+      const isSelected = e.id === selectedEntityId;
       if (gType === 'Polygon' && Array.isArray(e.coords) && e.coords.length >= 3) {
+        if (!isSelected && !isTraced && !bounds.contains([e.lat, e.lon])) continue;
         L.polygon(e.coords, {
-          color: isBarrier ? '#ef4444' : e.id === selectedEntityId ? '#facc15' : isTraced ? '#06b6d4' : def.color,
+          color: isBarrier ? '#ef4444' : isSelected ? '#facc15' : isTraced ? '#06b6d4' : def.color,
           weight: 2.5,
-          fillOpacity: e.id === selectedEntityId ? 0.32 : 0.18,
+          fillOpacity: isSelected ? 0.32 : 0.18,
         })
           .on('click', () => !captureRef.current && selectRef.current(e.id))
           .addTo(grp);
       } else if (def.geom === 'LineString' && Array.isArray(e.coords) && e.coords.length >= 2) {
+        if (!isSelected && !isTraced && !bounds.contains([e.lat, e.lon]) && !bounds.contains(e.coords[0])) continue;
         L.polyline(e.coords, {
-          color: isBarrier ? '#ef4444' : e.id === selectedEntityId ? '#facc15' : isTraced ? '#06b6d4' : (e.attrs?.color as string) || def.color,
-          weight: isTraced || e.id === selectedEntityId ? 4.5 : 3,
+          color: isBarrier ? '#ef4444' : isSelected ? '#facc15' : isTraced ? '#06b6d4' : (e.attrs?.color as string) || def.color,
+          weight: isTraced || isSelected ? 4.5 : 3,
         })
           .on('click', () => !captureRef.current && selectRef.current(e.id))
           .addTo(grp);
-      } else {
+      } else if (e.type === 'POSTE_HTA_BT' || isSelected || isTraced || isBarrier) {
+        if (!isSelected && !isTraced && !bounds.contains([e.lat, e.lon])) continue;
         L.circleMarker([e.lat, e.lon], {
-          radius: e.type === 'POSTE_HTA_BT' ? 8 : 5,
+          radius: e.type === 'POSTE_HTA_BT' ? 8 : 6,
           color: '#fff',
           weight: 1.5,
           fillColor: errorEntityIds.has(e.id) || isBarrier ? '#dc2626' : isTraced ? '#06b6d4' : def.color,
@@ -609,9 +626,35 @@ export function FieldMap(props: FieldMapProps) {
         })
           .on('click', () => !captureRef.current && selectRef.current(e.id))
           .addTo(grp);
+        renderedPoints += 1;
+      } else {
+        deferredPoints.push(e);
       }
     }
-  }, [entities, selectedEntityId, errorEntityIds, highlightedEntityIds, barrierEntityIds, engine]);
+    for (const e of deferredPoints) {
+      if (!bounds.contains([e.lat, e.lon])) continue;
+      if (e.type === 'COMPTEUR' && zoom < 13 && deferredPoints.length > 500) {
+        culled += 1;
+        continue;
+      }
+      if (renderedPoints >= MAX_LEAFLET_POINTS) {
+        culled += 1;
+        continue;
+      }
+      const def = OBJECT_TYPE_MAP[e.type];
+      L.circleMarker([e.lat, e.lon], {
+        radius: 5,
+        color: '#fff',
+        weight: 1.2,
+        fillColor: errorEntityIds.has(e.id) ? '#dc2626' : def.color,
+        fillOpacity: 0.92,
+      })
+        .on('click', () => !captureRef.current && selectRef.current(e.id))
+        .addTo(grp);
+      renderedPoints += 1;
+    }
+    setLfCulledCount(culled);
+  }, [entities, selectedEntityId, errorEntityIds, highlightedEntityIds, barrierEntityIds, engine, lfViewportTick]);
 
   // Édition de sommets (poignées déplaçables + clic droit pour supprimer) — MapLibre & Leaflet
   const updateGeomRef = useRef(onUpdateEntityGeometry);
@@ -873,6 +916,11 @@ export function FieldMap(props: FieldMapProps) {
           </div>
         );
       })()}
+      {engine === 'leaflet' && lfCulledCount > 0 && (
+        <div className="absolute bottom-3 left-3 z-20 px-2.5 py-1 rounded-lg bg-slate-900/85 text-white text-[10px] font-bold shadow pointer-events-none">
+          Vue 2D allégée : zoomez pour afficher +{lfCulledCount.toLocaleString('fr-FR')} objet(s)
+        </div>
+      )}
     </div>
   );
 }

@@ -57,8 +57,27 @@ function isIndexedDbAvailable(): boolean {
   return typeof indexedDB !== 'undefined';
 }
 
+let sharedDbPromise: Promise<IDBDatabase> | null = null;
+let cachedAesKey: { passphrase: string; saltB64: string; key: CryptoKey } | null = null;
+let lastSavedEncKey = '';
+let lastSavedEntities = new Map<string, NetworkEntity>();
+let lastSavedPhotos = new Map<string, FieldPhoto>();
+let lastSavedQueue = new Map<string, SyncQueueItem>();
+let lastSavedAudits = new Map<string, AuditLogEntry>();
+let lastSavedMetaJson = '';
+
+function resetIncrementalCache(): void {
+  lastSavedEncKey = '';
+  lastSavedEntities = new Map();
+  lastSavedPhotos = new Map();
+  lastSavedQueue = new Map();
+  lastSavedAudits = new Map();
+  lastSavedMetaJson = '';
+}
+
 function openDb(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
+  if (sharedDbPromise) return sharedDbPromise;
+  sharedDbPromise = new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
@@ -74,9 +93,15 @@ function openDb(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains('tiles')) db.createObjectStore('tiles');
       if (!db.objectStoreNames.contains('kv')) db.createObjectStore('kv');
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => { db.close(); sharedDbPromise = null; };
+      db.onclose = () => { sharedDbPromise = null; };
+      resolve(db);
+    };
+    req.onerror = () => { sharedDbPromise = null; reject(req.error); };
   });
+  return sharedDbPromise;
 }
 
 function txDone(tx: IDBTransaction): Promise<void> {
@@ -247,7 +272,6 @@ export async function savePhotoBlob(photoId: string, blob: Blob): Promise<void> 
   const tx = db.transaction('photo_blobs', 'readwrite');
   tx.objectStore('photo_blobs').put(blob, photoId);
   await txDone(tx);
-  db.close();
 }
 
 export async function getPhotoBlob(photoId: string): Promise<Blob | null> {
@@ -255,7 +279,6 @@ export async function getPhotoBlob(photoId: string): Promise<Blob | null> {
   const db = await openDb();
   const tx = db.transaction('photo_blobs', 'readonly');
   const res = await reqPromise<Blob | undefined>(tx.objectStore('photo_blobs').get(photoId));
-  db.close();
   return res || null;
 }
 
@@ -267,7 +290,6 @@ export async function purgeSyncedPhotoBlobs(syncedPhotoIds: string[]): Promise<n
   const st = tx.objectStore('photo_blobs');
   for (const id of syncedPhotoIds) st.delete(id);
   await txDone(tx);
-  db.close();
   return syncedPhotoIds.length;
 }
 
@@ -278,7 +300,7 @@ export async function putSingleEntity(entity: NetworkEntity): Promise<void> {
   const tx = db.transaction('entities', 'readwrite');
   tx.objectStore('entities').put(entity);
   await txDone(tx);
-  db.close();
+  if (lastSavedEncKey === 'plain') lastSavedEntities.set(entity.id, entity);
 }
 
 async function syncKeyedStore(store: IDBObjectStore, records: { id?: string }[]): Promise<void> {
@@ -338,47 +360,108 @@ export async function saveWorkspaceNormalized(
     }
   }
 
-  // Préparer les enregistrements (chiffrés ou en clair) AVANT d'ouvrir la transaction IDB (évite l'auto-commit IDB)
+  // Préparer les enregistrements (chiffrés ou en clair) en mode INCRÉMENTAL (seules les fiches modifiées/supprimées sont écrites)
   const slimPhotos: FieldPhoto[] = Object.values(ws.photos).map((p) =>
     p.blobStored && p.dataUrl && p.dataUrl.length > 8000 ? { ...p, dataUrl: undefined } : p
   );
   const audits = ws.auditLogs.slice(0, 500);
+  // Plafonner la copie locale CRM dans metaBlob à 2 000 fiches (le référentiel 2,3M reste côté SQL serveur)
+  if (Array.isArray((metaBlob as Record<string, unknown>).crmRecords) && ((metaBlob as Record<string, unknown>).crmRecords as unknown[]).length > 2000) {
+    (metaBlob as Record<string, unknown>).crmRecords = ((metaBlob as Record<string, unknown>).crmRecords as unknown[]).slice(0, 2000);
+  }
 
   let saltB64: string | null = null;
-  let entityRows: { id?: string }[] = ws.entities;
-  let photoRows: { id?: string }[] = slimPhotos;
-  let queueRows: { id?: string }[] = ws.syncQueue;
-  let auditRows: { id?: string }[] = audits;
-  let metaRow: unknown = metaBlob;
-
+  let aesKey: CryptoKey | null = null;
   if (pass) {
-    const salt = crypto.getRandomValues(new Uint8Array(16));
-    saltB64 = bytesToBase64(salt);
-    const key = await deriveAesKey(pass, salt);
-    [entityRows, photoRows, queueRows, auditRows, metaRow] = await Promise.all([
-      Promise.all(ws.entities.map((e) => encryptWithKey(e, key, e.id))),
-      Promise.all(slimPhotos.map((p) => encryptWithKey(p, key, p.id))),
-      Promise.all(ws.syncQueue.map((q) => encryptWithKey(q, key, q.id))),
-      Promise.all(audits.map((a) => encryptWithKey(a, key, a.id))),
-      encryptWithKey(metaBlob, key),
-    ]);
+    if (cachedAesKey && cachedAesKey.passphrase === pass) {
+      saltB64 = cachedAesKey.saltB64;
+      aesKey = cachedAesKey.key;
+    } else {
+      const salt = crypto.getRandomValues(new Uint8Array(16));
+      saltB64 = bytesToBase64(salt);
+      aesKey = await deriveAesKey(pass, salt);
+      cachedAesKey = { passphrase: pass, saltB64, key: aesKey };
+    }
+  } else {
+    cachedAesKey = null;
   }
+
+  const encSignature = pass ? `enc:${saltB64}` : 'plain';
+  const forceFull = encSignature !== lastSavedEncKey;
+
+  const diffItems = <T extends { id: string }>(
+    nextList: T[],
+    prevMap: Map<string, T>
+  ): { upserts: T[]; deleteIds: string[]; nextMap: Map<string, T> } => {
+    const nextMap = new Map<string, T>();
+    const upserts: T[] = [];
+    for (const item of nextList) {
+      nextMap.set(item.id, item);
+      if (forceFull || prevMap.get(item.id) !== item) upserts.push(item);
+    }
+    const deleteIds: string[] = [];
+    if (!forceFull) {
+      for (const oldId of prevMap.keys()) {
+        if (!nextMap.has(oldId)) deleteIds.push(oldId);
+      }
+    }
+    return { upserts, deleteIds, nextMap };
+  };
+
+  const entDiff = diffItems(ws.entities, lastSavedEntities);
+  const phDiff = diffItems(slimPhotos, lastSavedPhotos);
+  const qDiff = diffItems(ws.syncQueue, lastSavedQueue);
+  const auDiff = diffItems(audits, lastSavedAudits);
+  const metaJson = JSON.stringify(metaBlob);
+  const metaChanged = forceFull || metaJson !== lastSavedMetaJson;
+
+  if (!forceFull && !metaChanged && !entDiff.upserts.length && !entDiff.deleteIds.length && !phDiff.upserts.length && !phDiff.deleteIds.length && !qDiff.upserts.length && !qDiff.deleteIds.length && !auDiff.upserts.length && !auDiff.deleteIds.length) {
+    return { engine: pass ? 'IndexedDB v2 (AES-GCM 256)' : 'IndexedDB v2 (Normalisé)', bytes: ws.entities.length * 620 + slimPhotos.length * 900 };
+  }
+
+  const encodeList = async <T extends { id: string }>(items: T[]): Promise<{ id?: string }[]> =>
+    aesKey ? Promise.all(items.map((x) => encryptWithKey(x, aesKey!, x.id))) : items;
+
+  const [entRows, phRows, qRows, auRows, metaRow] = await Promise.all([
+    encodeList(entDiff.upserts),
+    encodeList(phDiff.upserts),
+    encodeList(qDiff.upserts),
+    encodeList(auDiff.upserts),
+    metaChanged ? (aesKey ? encryptWithKey(metaBlob, aesKey) : Promise.resolve(metaBlob)) : Promise.resolve(undefined),
+  ]);
 
   const db = await openDb();
   const tx = db.transaction(['entities', 'photos_meta', 'sync_queue', 'audit_logs', 'kv'], 'readwrite');
+  const applyDiff = async (store: IDBObjectStore, rows: { id?: string }[], delIds: string[]) => {
+    if (forceFull) {
+      await syncKeyedStore(store, rows);
+      return;
+    }
+    for (const id of delIds) store.delete(id);
+    for (const r of rows) store.put(r);
+  };
   await Promise.all([
-    syncKeyedStore(tx.objectStore('entities'), entityRows),
-    syncKeyedStore(tx.objectStore('photos_meta'), photoRows),
-    syncKeyedStore(tx.objectStore('sync_queue'), queueRows),
-    syncKeyedStore(tx.objectStore('audit_logs'), auditRows),
+    applyDiff(tx.objectStore('entities'), entRows, entDiff.deleteIds),
+    applyDiff(tx.objectStore('photos_meta'), phRows, phDiff.deleteIds),
+    applyDiff(tx.objectStore('sync_queue'), qRows, qDiff.deleteIds),
+    applyDiff(tx.objectStore('audit_logs'), auRows, auDiff.deleteIds),
   ]);
 
   const kv = tx.objectStore('kv');
-  kv.put(metaRow, 'meta');
-  kv.put(Boolean(pass), 'encrypted');
-  if (saltB64) kv.put(saltB64, 'enc_salt');
-  else kv.delete('enc_salt');
+  if (metaChanged) kv.put(metaRow, 'meta');
+  if (forceFull) {
+    kv.put(Boolean(pass), 'encrypted');
+    if (saltB64) kv.put(saltB64, 'enc_salt');
+    else kv.delete('enc_salt');
+  }
   await txDone(tx);
+
+  lastSavedEncKey = encSignature;
+  lastSavedEntities = entDiff.nextMap;
+  lastSavedPhotos = phDiff.nextMap;
+  lastSavedQueue = qDiff.nextMap;
+  lastSavedAudits = auDiff.nextMap;
+  lastSavedMetaJson = metaJson;
 
   let bytes = 0;
   try {
@@ -390,7 +473,6 @@ export async function saveWorkspaceNormalized(
     bytes = ws.entities.length * 620;
   }
   if (!bytes) bytes = ws.entities.length * 620 + Object.keys(ws.photos).length * 900;
-  db.close();
   return { engine: pass ? 'IndexedDB v2 (AES-GCM 256)' : 'IndexedDB v2 (Normalisé)', bytes };
 }
 
@@ -438,7 +520,6 @@ export async function loadWorkspaceNormalized(
       reqPromise<boolean | undefined>(kv.get('encrypted')),
       reqPromise<string | undefined>(kv.get('enc_salt')),
     ]);
-    db.close();
 
     if (!rawEntities.length && !rawMeta) return { data: null, engine: 'IndexedDB v2 (Normalisé)' };
 
@@ -455,6 +536,7 @@ export async function loadWorkspaceNormalized(
       }
       try {
         const key = await deriveAesKey(pass, base64ToBytes(saltB64!));
+        cachedAesKey = { passphrase: pass, saltB64: saltB64!, key };
         const unwrap = async <T,>(arr: unknown[]): Promise<T[]> =>
           Promise.all(arr.map((item) => (isEncryptedRecord(item) ? decryptWithKey<T>(item, key) : Promise.resolve(item as T))));
         [entities, photosArr, syncQueue, auditLogs] = await Promise.all([
@@ -468,6 +550,13 @@ export async function loadWorkspaceNormalized(
         return { data: null, engine: 'IndexedDB v2 (AES-GCM 256)', encrypted: true, locked: true };
       }
     }
+
+    lastSavedEncKey = hasEnc && saltB64 ? `enc:${saltB64}` : 'plain';
+    lastSavedEntities = new Map(entities.map((e) => [e.id, e]));
+    lastSavedPhotos = new Map(photosArr.map((p) => [p.id, p]));
+    lastSavedQueue = new Map(syncQueue.map((q) => [q.id, q]));
+    lastSavedAudits = new Map(auditLogs.map((a) => [a.id, a]));
+    lastSavedMetaJson = JSON.stringify(meta);
 
     const photos: Record<string, FieldPhoto> = {};
     for (const p of photosArr) photos[p.id] = p;
@@ -495,7 +584,6 @@ export async function cacheOfflineTile(key: string, blob: Blob): Promise<void> {
   const tx = db.transaction('tiles', 'readwrite');
   tx.objectStore('tiles').put(blob, key);
   await txDone(tx);
-  db.close();
 }
 
 export async function getOfflineTile(key: string): Promise<Blob | null> {
@@ -503,7 +591,6 @@ export async function getOfflineTile(key: string): Promise<Blob | null> {
   const db = await openDb();
   const tx = db.transaction('tiles', 'readonly');
   const res = await reqPromise<Blob | undefined>(tx.objectStore('tiles').get(key));
-  db.close();
   return res || null;
 }
 
@@ -512,8 +599,12 @@ export async function countCachedTiles(): Promise<number> {
   const db = await openDb();
   const tx = db.transaction('tiles', 'readonly');
   const n = await reqPromise<number>(tx.objectStore('tiles').count());
-  db.close();
   return n;
+}
+
+export function resetNormalizedDbCache(): void {
+  resetIncrementalCache();
+  cachedAesKey = null;
 }
 
 function deleteIdbDatabase(name: string): Promise<void> {
@@ -527,6 +618,11 @@ function deleteIdbDatabase(name: string): Promise<void> {
 
 // Effacement complet à distance (MDM / clôture M13 §6.4 — v1 + v2 + caches SW + stockage natif)
 export async function wipeAllLocalData(): Promise<void> {
+  resetNormalizedDbCache();
+  if (sharedDbPromise) {
+    try { (await sharedDbPromise).close(); } catch { /* ignore */ }
+    sharedDbPromise = null;
+  }
   if (typeof localStorage !== 'undefined') {
     localStorage.removeItem(LS_FALLBACK);
     localStorage.removeItem('rgcs_field_collector_state_v1');

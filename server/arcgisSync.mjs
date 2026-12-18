@@ -54,7 +54,7 @@ export async function fetchArcGisLayerSchema(featureServerUrl, layerId, token) {
   return fetchJson(`${cleanBase(featureServerUrl)}/${layerId}?${qs.toString()}`);
 }
 
-// Requête paginée automatique (gère exceededTransferLimit)
+// Requête paginée automatique (gère exceededTransferLimit, plafond configurable pour millions d'objets)
 export async function queryArcGisLayerAll({
   featureServerUrl,
   layerId = 0,
@@ -62,12 +62,16 @@ export async function queryArcGisLayerAll({
   outFields = '*',
   outSR = '4326',
   pageSize = 1000,
+  startOffset = 0,
+  maxPages = 10000,
   token,
 }) {
   const all = [];
-  let offset = 0;
+  let offset = Math.max(0, Number(startOffset) || 0);
   let pages = 0;
-  while (pages < 500) {
+  let hasMore = false;
+  const cap = Math.max(1, Number(maxPages) || 10000);
+  while (pages < cap) {
     pages += 1;
     const qs = new URLSearchParams({
       where,
@@ -83,10 +87,14 @@ export async function queryArcGisLayerAll({
     const feats = Array.isArray(data.features) ? data.features : [];
     all.push(...feats);
     const exceeded = Boolean(data.exceededTransferLimit || data.properties?.exceededTransferLimit);
-    if (!exceeded || feats.length < pageSize) break;
     offset += feats.length;
+    if (!exceeded || feats.length < pageSize) {
+      hasMore = false;
+      break;
+    }
+    hasMore = true;
   }
-  return { features: all, pages };
+  return { features: all, pages, nextOffset: offset, hasMore };
 }
 
 export async function applyArcGisEdits({
@@ -97,17 +105,37 @@ export async function applyArcGisEdits({
   deletes = [],
   gdbVersion,
   rollbackOnFailure = true,
+  batchSize = 500,
   token,
 }) {
-  const form = new URLSearchParams();
-  form.set('f', 'json');
-  form.set('rollbackOnFailure', String(rollbackOnFailure));
-  if (adds.length) form.set('adds', JSON.stringify(adds));
-  if (updates.length) form.set('updates', JSON.stringify(updates));
-  if (deletes.length) form.set('deletes', deletes.join(','));
-  if (gdbVersion) form.set('gdbVersion', gdbVersion);
-  if (token) form.set('token', token);
-  return fetchJson(`${cleanBase(featureServerUrl)}/${layerId}/applyEdits`, { method: 'POST', body: form });
+  const sendOne = async (a, u, d) => {
+    const form = new URLSearchParams();
+    form.set('f', 'json');
+    form.set('rollbackOnFailure', String(rollbackOnFailure));
+    if (a.length) form.set('adds', JSON.stringify(a));
+    if (u.length) form.set('updates', JSON.stringify(u));
+    if (d.length) form.set('deletes', d.join(','));
+    if (gdbVersion) form.set('gdbVersion', gdbVersion);
+    if (token) form.set('token', token);
+    return fetchJson(`${cleanBase(featureServerUrl)}/${layerId}/applyEdits`, { method: 'POST', body: form });
+  };
+  const sz = Math.max(50, Math.min(2000, Number(batchSize) || 500));
+  if (adds.length <= sz && updates.length <= sz && deletes.length <= sz) {
+    return sendOne(adds, updates, deletes);
+  }
+  const addResults = [];
+  const updateResults = [];
+  const deleteResults = [];
+  const maxLen = Math.max(adds.length, updates.length, deletes.length);
+  let batches = 0;
+  for (let i = 0; i < maxLen; i += sz) {
+    batches += 1;
+    const r = await sendOne(adds.slice(i, i + sz), updates.slice(i, i + sz), deletes.slice(i, i + sz));
+    if (Array.isArray(r.addResults)) addResults.push(...r.addResults);
+    if (Array.isArray(r.updateResults)) updateResults.push(...r.updateResults);
+    if (Array.isArray(r.deleteResults)) deleteResults.push(...r.deleteResults);
+  }
+  return { addResults, updateResults, deleteResults, batches };
 }
 
 export async function addArcGisAttachment({

@@ -1,6 +1,7 @@
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 import {
   addArcGisAttachment,
   applyArcGisEdits,
@@ -29,14 +30,17 @@ import {
   exportFileGeodatabaseViaGdal,
 } from './gis.mjs';
 import { createMockArcGisServer } from './mockArcgisServer.mjs';
+import { createDatabase } from './pgDb.mjs';
 import { PhotoObjectStore } from './storage.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const EXPORT_ROLES = ['SUPERVISEUR_N1', 'CONTROLEUR_SENELEC', 'ADMIN_SIG'];
 const N1_ROLES = ['SUPERVISEUR_N1', 'ADMIN_SIG'];
 const N3_ROLES = ['CONTROLEUR_SENELEC', 'ADMIN_SIG'];
+const DEFAULT_MAX_BODY_BYTES = Math.max(5, Number(process.env.RGCS_MAX_BODY_MB || 25)) * 1024 * 1024;
+const GZIP_THRESHOLD_BYTES = 2048;
 
-function readBody(req, maxBytes = 25 * 1024 * 1024) {
+function readBody(req, maxBytes = DEFAULT_MAX_BODY_BYTES) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
@@ -58,8 +62,9 @@ function buildCorsHeaders(req) {
   const allowedCsv = process.env.ALLOWED_ORIGINS || '';
   const origin = req?.headers?.origin || '';
   const headers = {
-    'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+    'Access-Control-Allow-Headers': 'Authorization, Content-Type, If-None-Match',
     'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+    'Access-Control-Expose-Headers': 'ETag, Content-Disposition',
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'strict-origin-when-cross-origin',
   };
@@ -75,13 +80,47 @@ function buildCorsHeaders(req) {
   return headers;
 }
 
-function sendJsonWithReq(res, data, status = 200, req = null) {
-  const payload = JSON.stringify(data);
-  res.writeHead(status, {
+function acceptsGzip(req) {
+  return /\bgzip\b/i.test(String(req?.headers?.['accept-encoding'] || ''));
+}
+
+function sendJsonWithReq(res, data, status = 200, req = null, extraHeaders = null) {
+  const payload = typeof data === 'string' ? data : JSON.stringify(data);
+  const raw = Buffer.from(payload, 'utf8');
+  const cors = buildCorsHeaders(req);
+  const vary = cors.Vary ? `${cors.Vary}, Accept-Encoding` : 'Accept-Encoding';
+  const headers = {
     'Content-Type': 'application/json; charset=utf-8',
-    ...buildCorsHeaders(req),
-  });
-  res.end(payload);
+    ...cors,
+    ...(extraHeaders || {}),
+    Vary: vary,
+  };
+  if (raw.length >= GZIP_THRESHOLD_BYTES && acceptsGzip(req)) {
+    const gz = zlib.gzipSync(raw, { level: 6 });
+    headers['Content-Encoding'] = 'gzip';
+    headers['Content-Length'] = String(gz.length);
+    res.writeHead(status, headers);
+    res.end(gz);
+    return;
+  }
+  headers['Content-Length'] = String(raw.length);
+  res.writeHead(status, headers);
+  res.end(raw);
+}
+
+function filterPhoneFreeRecords(incoming) {
+  const clean = [];
+  const rejected = [];
+  for (const item of Array.isArray(incoming) ? incoming : []) {
+    if (!item || !item.id) continue;
+    const phoneField = findPhoneInObject(item);
+    if (phoneField) {
+      rejected.push({ id: String(item.id), reason: `Numéro de téléphone interdit détecté (${phoneField}).` });
+      continue;
+    }
+    clean.push(item);
+  }
+  return { clean, rejected };
 }
 
 const CHARTER_EXEMPT_PATHS = new Set([
@@ -146,10 +185,14 @@ export function createApiServer(opts = {}) {
   assertProductionAuthConfig();
   const dataDir = opts.dataDir || path.join(__dirname, 'data');
   const dbPath = opts.dbPath || path.join(dataDir, 'rgcs.sqlite');
-  const db = new RgcsDatabase(dbPath);
-  const store = new PhotoObjectStore(opts.photosDir || path.join(dataDir, 'photos'));
+  const db = opts.db || new RgcsDatabase(dbPath);
+  const store = opts.store || new PhotoObjectStore(opts.photosDir || path.join(dataDir, 'photos'));
 
-  // Révocation JWT en mémoire (par jti jusqu'à expiration)
+  // Cache mémoire du filtre de Bloom (invalidé par version de serial_index + ETag 304)
+  let bloomCache = { version: '', etag: '', json: '', gzip: null };
+  let activeConnections = 0;
+
+  // Révocation JWT (persistée en base pour cohérence multi-workers + cache mémoire rapide)
   const revokedJtis = new Map();
   // Limitation de débit sur /api/auth/login (fenêtre glissante 15 min)
   const loginAttempts = new Map();
@@ -183,7 +226,7 @@ export function createApiServer(opts = {}) {
     return mockArcgisUrl;
   };
 
-  const authenticate = (req) => {
+  const authenticate = async (req) => {
     const auth = req.headers.authorization || '';
     const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : null;
     if (!token) return null;
@@ -193,14 +236,15 @@ export function createApiServer(opts = {}) {
       const exp = revokedJtis.get(payload.jti);
       if (exp && exp * 1000 > Date.now()) return null;
       if (exp) revokedJtis.delete(payload.jti);
+      if (db.isJtiRevoked && await db.isJtiRevoked(payload.jti)) return null;
     }
-    const user = db.getUser(payload.sub);
+    const user = await db.getUser(payload.sub);
     if (!user || user.revoked) return null;
     return { ...user, _jwtPayload: payload };
   };
 
   const server = http.createServer(async (req, res) => {
-    const sendJson = (r, data, status = 200) => sendJsonWithReq(r, data, status, req);
+    const sendJson = (r, data, status = 200, _req = null, extraHeaders = null) => sendJsonWithReq(r, data, status, req, extraHeaders);
     if (req.method === 'OPTIONS') {
       res.writeHead(204, buildCorsHeaders(req));
       return res.end();
@@ -212,12 +256,23 @@ export function createApiServer(opts = {}) {
     try {
       // --- PUBLIC ---
       if (pathname === '/api/health' && req.method === 'GET') {
+        const [entitiesCount, serialsCount, crmCount] = await Promise.all([
+          db.countEntities(),
+          db.countSerials(),
+          db.countCrm(),
+        ]);
         return sendJson(res, {
           status: 'ok',
           service: 'rgcs-field-collector-api',
           engine: db.engine,
-          entities: db.listEntities().length,
-          serials: db.listAllSerials().length,
+          photoBackend: store.backend,
+          entities: entitiesCount,
+          serials: serialsCount,
+          crmRecords: crmCount,
+          activeConnections,
+          memoryMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
+          uptimeSec: Math.round(process.uptime()),
+          pid: process.pid,
           timestamp: new Date().toISOString(),
         });
       }
@@ -231,12 +286,12 @@ export function createApiServer(opts = {}) {
           res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8', 'Retry-After': String(rl.retryAfterSec), ...buildCorsHeaders(req) });
           return res.end(JSON.stringify({ error: `Trop de tentatives de connexion. Réessayez dans ${rl.retryAfterSec} s.` }));
         }
-        const user = db.getUser(uname);
+        const user = await db.getUser(uname);
         if (!user || user.revoked || !verifyPassword(body.password || '', user.passwordHash)) {
           return sendJson(res, { error: 'Identifiants invalides ou compte révoqué.' }, 401, req);
         }
         const token = signJwt({ sub: user.username, role: user.role, delegation: user.delegation });
-        db.appendAudit({
+        await db.appendAudit({
           actor: user.username,
           role: user.role,
           action: 'LOGIN',
@@ -260,7 +315,7 @@ export function createApiServer(opts = {}) {
       }
 
       // --- AUTHENTICATED ---
-      const user = authenticate(req);
+      const user = await authenticate(req);
       if (!user) return sendJson(res, { error: 'Authentification nominative requise.' }, 401);
       if (!user.charterAccepted && !CHARTER_EXEMPT_PATHS.has(pathname)) {
         return sendJson(res, { error: 'Signature préalable de la charte de confidentialité CDP requise (§6.4).' }, 403);
@@ -279,8 +334,8 @@ export function createApiServer(opts = {}) {
       }
 
       if (pathname === '/api/auth/charter' && req.method === 'POST') {
-        const at = db.acceptCharter(user.username);
-        db.appendAudit({
+        const at = await db.acceptCharter(user.username);
+        await db.appendAudit({
           actor: user.username,
           role: user.role,
           action: 'CHARTER_SIGNED',
@@ -294,8 +349,9 @@ export function createApiServer(opts = {}) {
       if (pathname === '/api/auth/logout' && req.method === 'POST') {
         if (user._jwtPayload?.jti && user._jwtPayload?.exp) {
           revokedJtis.set(user._jwtPayload.jti, user._jwtPayload.exp);
+          if (db.revokeJti) await db.revokeJti(user._jwtPayload.jti, user._jwtPayload.exp);
         }
-        db.appendAudit({
+        await db.appendAudit({
           actor: user.username,
           role: user.role,
           action: 'LOGOUT',
@@ -308,7 +364,7 @@ export function createApiServer(opts = {}) {
 
       if (pathname === '/api/auth/users' && req.method === 'GET') {
         if (!hasAnyRole(user, ['ADMIN_SIG'])) return sendJson(res, { error: 'Accès réservé ADMIN_SIG.' }, 403, req);
-        return sendJson(res, { users: db.listUsers() }, 200, req);
+        return sendJson(res, { users: await db.listUsers() }, 200, req);
       }
 
       if (pathname === '/api/auth/users' && req.method === 'POST') {
@@ -318,8 +374,8 @@ export function createApiServer(opts = {}) {
           return sendJson(res, { error: `Rôle invalide. Valeurs autorisées : ${VALID_AUTH_ROLES.join(', ')}.` }, 400, req);
         }
         try {
-          const created = db.createUser(body);
-          db.appendAudit({
+          const created = await db.createUser(body);
+          await db.appendAudit({
             actor: user.username,
             role: user.role,
             action: 'USER_CREATED',
@@ -336,8 +392,8 @@ export function createApiServer(opts = {}) {
       if (pathname === '/api/auth/revoke' && req.method === 'POST') {
         if (!hasAnyRole(user, ['ADMIN_SIG'])) return sendJson(res, { error: 'Accès réservé ADMIN_SIG.' }, 403);
         const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
-        db.revokeUser(body.username, body.revoked !== false);
-        db.appendAudit({
+        await db.revokeUser(body.username, body.revoked !== false);
+        await db.appendAudit({
           actor: user.username,
           role: user.role,
           action: body.revoked === false ? 'USER_RESTORED' : 'USER_REVOKED',
@@ -348,69 +404,143 @@ export function createApiServer(opts = {}) {
         return sendJson(res, { ok: true });
       }
 
-      // Workspace snapshot pull
+      // Catalogue léger postes HTA/BT & départs (permet à une tablette de choisir son poste sans télécharger 2,3M clients)
+      if (pathname === '/api/postes' && req.method === 'GET') {
+        const includeDeparts = url.searchParams.get('includeDeparts') !== '0';
+        const reqDel = url.searchParams.get('delegation');
+        const delegation = user.delegation === 'ALL' ? (reqDel || 'ALL') : user.delegation;
+        const items = await db.listPostesSummary(delegation, includeDeparts);
+        return sendJson(res, { items, total: items.length, delegation });
+      }
+
+      // Compteurs globaux rapides (GROUP BY type, sans charger les objets)
+      if (pathname === '/api/entities/summary' && req.method === 'GET') {
+        const reqDel = url.searchParams.get('delegation');
+        const delegation = user.delegation === 'ALL' ? (reqDel || 'ALL') : user.delegation;
+        const [byType, total, serials, photos, crmTotal] = await Promise.all([
+          db.getEntityCountsByType(delegation),
+          db.countEntities({ delegation }),
+          db.countSerials(),
+          db.countPhotos(),
+          hasAnyRole(user, EXPORT_ROLES) ? db.countCrm({ delegation }) : Promise.resolve(0),
+        ]);
+        return sendJson(res, { delegation, total, byType, serials, photos, crmTotal, engine: db.engine });
+      }
+
+      // Workspace pull (supporte pagination par curseur, delta ?since=, filtre ?posteId=/?departId=/?bbox= et mode rétrocompatible)
       if (pathname === '/api/workspace' && req.method === 'GET') {
-        const entities = db.listEntities({ delegation: user.delegation });
-        const posteIds = new Set(entities.filter((e) => e.type === 'POSTE_HTA_BT').map((e) => e.id));
-        const allN1 = db.getN1Validations();
-        const allRec = db.getReceptions();
-        const scopedN1 = user.delegation === 'ALL'
-          ? allN1
-          : Object.fromEntries(Object.entries(allN1).filter(([k, v]) => posteIds.has(k) || isWithinDelegation(user, v?.delegation)));
-        const scopedRec = user.delegation === 'ALL'
-          ? allRec
-          : Object.fromEntries(Object.entries(allRec).filter(([k, v]) => posteIds.has(k) || isWithinDelegation(user, v?.delegation)));
-        const allHse = db.getKv('hseLogs', []);
-        const scopedHse = user.delegation === 'ALL'
-          ? allHse
-          : allHse.filter((h) => isWithinDelegation(user, h?.delegation));
-        const allPhotos = db.listPhotosMeta();
-        const usedPhotoIds = new Set();
+        const posteId = url.searchParams.get('posteId') || undefined;
+        const departId = url.searchParams.get('departId') || undefined;
+        const parentId = url.searchParams.get('parentId') || undefined;
+        const type = url.searchParams.get('type') || undefined;
+        const bbox = url.searchParams.get('bbox') || undefined;
+        const since = url.searchParams.get('since') || undefined;
+        const cursor = url.searchParams.get('cursor') || undefined;
+        const reqDel = url.searchParams.get('delegation');
+        const delegation = user.delegation === 'ALL' ? (reqDel || 'ALL') : user.delegation;
+        const isPaged = url.searchParams.get('paginated') === '1' || Boolean(url.searchParams.get('limit') || cursor || since || posteId || departId || bbox);
+        const includeMeta = url.searchParams.get('includeMeta') !== '0' && !cursor;
+        const includeCrm = url.searchParams.get('includeCrm') !== '0' && !cursor && hasAnyRole(user, EXPORT_ROLES);
+        const rawLimit = Number(url.searchParams.get('limit') || (isPaged ? 2000 : 50000));
+        const limit = Math.max(1, Math.min(50000, Number.isFinite(rawLimit) ? rawLimit : 2000));
+        const offset = Math.max(0, Number(url.searchParams.get('offset') || 0));
+
+        const page = await db.listEntitiesPaged({
+          delegation,
+          type,
+          posteId,
+          departId,
+          parentId,
+          bbox,
+          since,
+          cursor,
+          limit,
+          offset,
+          skipCount: Boolean(cursor),
+        });
+        const entities = page.items;
+        const usedPhotoIds = [];
+        const seenPhotos = new Set();
         for (const e of entities) {
-          if (e.photoId) usedPhotoIds.add(e.photoId);
-          if (Array.isArray(e.photoIds)) for (const pid of e.photoIds) if (pid) usedPhotoIds.add(pid);
+          if (e.photoId && !seenPhotos.has(e.photoId)) { seenPhotos.add(e.photoId); usedPhotoIds.push(e.photoId); }
+          if (Array.isArray(e.photoIds)) {
+            for (const pid of e.photoIds) if (pid && !seenPhotos.has(pid)) { seenPhotos.add(pid); usedPhotoIds.push(pid); }
+          }
         }
-        const scopedPhotos = user.delegation === 'ALL'
-          ? allPhotos
-          : Object.fromEntries(Object.entries(allPhotos).filter(([id, m]) => usedPhotoIds.has(id) || m?.capturedBy === user.username));
+        const scopedPhotos = await db.listPhotosMetaForIds(usedPhotoIds, includeMeta && !posteId && !departId ? user.username : null);
+
+        if (!includeMeta) {
+          return sendJson(res, {
+            entities,
+            photos: scopedPhotos,
+            meta: {
+              totalEntities: page.total,
+              returnedEntities: entities.length,
+              hasMore: page.hasMore,
+              nextCursor: page.nextCursor,
+              delta: Boolean(since),
+              engine: db.engine,
+            },
+            serverTime: new Date().toISOString(),
+          });
+        }
+
+        const posteIds = new Set(entities.filter((e) => e.type === 'POSTE_HTA_BT').map((e) => e.id));
+        if (posteId) posteIds.add(posteId);
+        const [allN1, allRec, scopedHse, scopedAnomalies, scopedReserves, scopedRisks, scopedAssignments, crmTotal, crmPage, qualityConfig] = await Promise.all([
+          db.getN1Validations(),
+          db.getReceptions(),
+          db.listHseLogs({ delegation }),
+          db.listAnomalies({ delegation }),
+          db.listReserves({ delegation }),
+          db.listRisks({ delegation }),
+          db.listAssignments({ delegation, assignedTo: user.username }),
+          hasAnyRole(user, EXPORT_ROLES) ? db.countCrm({ delegation }) : Promise.resolve(0),
+          includeCrm ? db.listCrmPaged({ delegation, limit: 2000, offset: 0 }) : Promise.resolve({ records: [] }),
+          db.getKv('qualityConfig', null),
+        ]);
+        const scopedN1 = user.delegation === 'ALL' && delegation === 'ALL'
+          ? allN1
+          : Object.fromEntries(Object.entries(allN1).filter(([k, v]) => posteIds.has(k) || isWithinDelegation({ delegation }, v?.delegation)));
+        const scopedRec = user.delegation === 'ALL' && delegation === 'ALL'
+          ? allRec
+          : Object.fromEntries(Object.entries(allRec).filter(([k, v]) => posteIds.has(k) || isWithinDelegation({ delegation }, v?.delegation)));
         const entityIds = new Set(entities.map((e) => e.id));
-        const allAnomalies = db.getKv('anomalies', []);
-        const allReserves = db.getKv('reserves', []);
-        const allRisks = db.getKv('risks', []);
-        const allAssignments = db.getKv('assignments', []);
-        const allCrm = hasAnyRole(user, EXPORT_ROLES) ? db.getKv('crmRecords', []) : [];
-        const scopedAnomalies = user.delegation === 'ALL'
-          ? allAnomalies
-          : allAnomalies.filter((a) => (a?.delegation ? isWithinDelegation(user, a.delegation) : !a?.entityId || entityIds.has(a.entityId)));
-        const scopedReserves = user.delegation === 'ALL'
-          ? allReserves
-          : allReserves.filter((r) => (r?.delegation ? isWithinDelegation(user, r.delegation) : !r?.posteId || posteIds.has(r.posteId)));
-        const scopedRisks = user.delegation === 'ALL'
-          ? allRisks
-          : allRisks.filter((r) => !r?.delegation || r.delegation === 'National' || isWithinDelegation(user, r.delegation));
-        const scopedAssignments = user.delegation === 'ALL'
-          ? allAssignments
-          : allAssignments.filter((a) => isWithinDelegation(user, a?.delegation) || a?.assignedTo === user.username);
-        const scopedCrm = user.delegation === 'ALL'
-          ? allCrm
-          : allCrm.filter((c) => isWithinDelegation(user, c?.delegation));
+        const filtAnomalies = user.delegation === 'ALL'
+          ? scopedAnomalies
+          : scopedAnomalies.filter((a) => (a?.delegation ? isWithinDelegation(user, a.delegation) : !a?.entityId || entityIds.has(a.entityId)));
+        const filtReserves = user.delegation === 'ALL'
+          ? scopedReserves
+          : scopedReserves.filter((r) => (r?.delegation ? isWithinDelegation(user, r.delegation) : !r?.posteId || posteIds.has(r.posteId)));
+
         return sendJson(res, {
           entities,
           photos: scopedPhotos,
-          anomalies: scopedAnomalies,
-          reserves: scopedReserves,
+          anomalies: filtAnomalies,
+          reserves: filtReserves,
           risks: scopedRisks,
           assignments: scopedAssignments,
-          crmRecords: scopedCrm,
+          crmRecords: crmPage.records,
+          crmTotal,
           hseLogs: scopedHse,
           n1Validations: scopedN1,
           receptions: scopedRec,
-          qualityConfig: db.getKv('qualityConfig', null),
+          qualityConfig,
+          meta: {
+            totalEntities: page.total,
+            returnedEntities: entities.length,
+            hasMore: page.hasMore,
+            nextCursor: page.nextCursor,
+            delta: Boolean(since),
+            crmTotal,
+            crmTruncated: crmTotal > crmPage.records.length,
+            engine: db.engine,
+          },
           serverTime: new Date().toISOString(),
         });
       }
 
-      // Sync batch push (delta entities + CDP phone ban + délégation + unicité série + version optimiste + merge KV)
+      // Sync batch push (transaction SQLite/PG + delta entities + CDP phone ban + délégation + unicité série + version optimiste + tables indexées)
       if (pathname === '/api/sync/push' && req.method === 'POST') {
         const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
         const upserts = Array.isArray(body.entities) ? body.entities : [];
@@ -421,104 +551,176 @@ export function createApiServer(opts = {}) {
         let accepted = 0;
         let deleted = 0;
 
-        for (const e of upserts) {
-          if (!e || !e.id) continue;
-          const phoneField = findPhoneInObject(e);
-          if (phoneField) {
-            rejected.push({ id: e.id, reason: `Numéro de téléphone interdit détecté (${phoneField}).` });
-            continue;
-          }
-          const existing = db.getEntity(e.id);
-          const targetDelegation = e.delegation || existing?.delegation || user.delegation;
-          if (!isWithinDelegation(user, targetDelegation) || (existing && !isWithinDelegation(user, existing.delegation))) {
-            rejected.push({ id: e.id, reason: `Hors périmètre de délégation (${user.delegation} uniquement).` });
-            continue;
-          }
-          if (existing && typeof e.version === 'number' && e.version < existing.version) {
-            conflicts.push({
-              id: e.id,
-              kind: 'VERSION',
-              clientVersion: e.version,
-              serverVersion: existing.version,
-              delegation: existing.delegation,
-              reason: `Version locale obsolète (v${e.version} < serveur v${existing.version}).`,
-            });
-            continue;
-          }
-          if (e.type === 'COMPTEUR' && e.attrs?.numeroSerie) {
-            const c = db.checkSerialConflict(e.attrs.numeroSerie, e.id);
-            if (c) {
+        const applyEntitySyncSync = () => {
+          for (const e of upserts) {
+            if (!e || !e.id) continue;
+            const phoneField = findPhoneInObject(e);
+            if (phoneField) {
+              rejected.push({ id: e.id, reason: `Numéro de téléphone interdit détecté (${phoneField}).` });
+              continue;
+            }
+            const existing = db.getEntity(e.id);
+            const targetDelegation = e.delegation || existing?.delegation || user.delegation;
+            if (!isWithinDelegation(user, targetDelegation) || (existing && !isWithinDelegation(user, existing.delegation))) {
+              rejected.push({ id: e.id, reason: `Hors périmètre de délégation (${user.delegation} uniquement).` });
+              continue;
+            }
+            if (existing && typeof e.version === 'number' && e.version < existing.version) {
               conflicts.push({
                 id: e.id,
-                kind: 'SERIAL',
-                serial: e.attrs.numeroSerie,
-                existingEntityId: c.entity_id,
-                delegation: c.delegation,
-                reason: `Numéro de compteur ${e.attrs.numeroSerie} déjà attribué à ${c.entity_id} (${c.delegation}).`,
+                kind: 'VERSION',
+                clientVersion: e.version,
+                serverVersion: existing.version,
+                delegation: existing.delegation,
+                reason: `Version locale obsolète (v${e.version} < serveur v${existing.version}).`,
               });
               continue;
             }
+            if (e.type === 'COMPTEUR' && e.attrs?.numeroSerie) {
+              const c = db.checkSerialConflict(e.attrs.numeroSerie, e.id);
+              if (c) {
+                conflicts.push({
+                  id: e.id,
+                  kind: 'SERIAL',
+                  serial: e.attrs.numeroSerie,
+                  existingEntityId: c.entity_id,
+                  delegation: c.delegation,
+                  reason: `Numéro de compteur ${e.attrs.numeroSerie} déjà attribué à ${c.entity_id} (${c.delegation}).`,
+                });
+                continue;
+              }
+            }
+            const nextVersion = db.upsertEntity(
+              user.delegation === 'ALL' ? e : { ...e, delegation: user.delegation },
+              user.username
+            );
+            versions[e.id] = nextVersion;
+            accepted += 1;
           }
-          const nextVersion = db.upsertEntity(
-            user.delegation === 'ALL' ? e : { ...e, delegation: user.delegation },
-            user.username
-          );
-          versions[e.id] = nextVersion;
-          accepted += 1;
-        }
-        for (const id of deletes) {
-          const existing = db.getEntity(id);
-          if (existing && !isWithinDelegation(user, existing.delegation)) {
-            rejected.push({ id, reason: `Suppression refusée hors délégation (${user.delegation} uniquement).` });
-            continue;
-          }
-          if (existing && existing.type === 'POSTE_HTA_BT' && !hasAnyRole(user, ['ADMIN_SIG'])) {
-            const rec = db.getReception(existing.id);
-            if (rec && (rec.status === 'ACCEPTE' || rec.ouvertLot1)) {
-              rejected.push({ id, reason: 'Suppression interdite sur un poste déjà accepté N3 ou ouvert Lot 1.' });
+          for (const id of deletes) {
+            const existing = db.getEntity(id);
+            if (existing && !isWithinDelegation(user, existing.delegation)) {
+              rejected.push({ id, reason: `Suppression refusée hors délégation (${user.delegation} uniquement).` });
               continue;
             }
+            if (existing && existing.type === 'POSTE_HTA_BT' && !hasAnyRole(user, ['ADMIN_SIG'])) {
+              const rec = db.getReception(existing.id);
+              if (rec && (rec.status === 'ACCEPTE' || rec.ouvertLot1)) {
+                rejected.push({ id, reason: 'Suppression interdite sur un poste déjà accepté N3 ou ouvert Lot 1.' });
+                continue;
+              }
+            }
+            if (existing) {
+              db.deleteEntity(id);
+              deleted += 1;
+            }
           }
-          if (existing) {
-            db.deleteEntity(id);
-            deleted += 1;
+        };
+
+        const applyEntitySyncAsync = async () => {
+          for (const e of upserts) {
+            if (!e || !e.id) continue;
+            const phoneField = findPhoneInObject(e);
+            if (phoneField) {
+              rejected.push({ id: e.id, reason: `Numéro de téléphone interdit détecté (${phoneField}).` });
+              continue;
+            }
+            const existing = await db.getEntity(e.id);
+            const targetDelegation = e.delegation || existing?.delegation || user.delegation;
+            if (!isWithinDelegation(user, targetDelegation) || (existing && !isWithinDelegation(user, existing.delegation))) {
+              rejected.push({ id: e.id, reason: `Hors périmètre de délégation (${user.delegation} uniquement).` });
+              continue;
+            }
+            if (existing && typeof e.version === 'number' && e.version < existing.version) {
+              conflicts.push({
+                id: e.id,
+                kind: 'VERSION',
+                clientVersion: e.version,
+                serverVersion: existing.version,
+                delegation: existing.delegation,
+                reason: `Version locale obsolète (v${e.version} < serveur v${existing.version}).`,
+              });
+              continue;
+            }
+            if (e.type === 'COMPTEUR' && e.attrs?.numeroSerie) {
+              const c = await db.checkSerialConflict(e.attrs.numeroSerie, e.id);
+              if (c) {
+                conflicts.push({
+                  id: e.id,
+                  kind: 'SERIAL',
+                  serial: e.attrs.numeroSerie,
+                  existingEntityId: c.entity_id,
+                  delegation: c.delegation,
+                  reason: `Numéro de compteur ${e.attrs.numeroSerie} déjà attribué à ${c.entity_id} (${c.delegation}).`,
+                });
+                continue;
+              }
+            }
+            const nextVersion = await db.upsertEntity(
+              user.delegation === 'ALL' ? e : { ...e, delegation: user.delegation },
+              user.username
+            );
+            versions[e.id] = nextVersion;
+            accepted += 1;
           }
+          for (const id of deletes) {
+            const existing = await db.getEntity(id);
+            if (existing && !isWithinDelegation(user, existing.delegation)) {
+              rejected.push({ id, reason: `Suppression refusée hors délégation (${user.delegation} uniquement).` });
+              continue;
+            }
+            if (existing && existing.type === 'POSTE_HTA_BT' && !hasAnyRole(user, ['ADMIN_SIG'])) {
+              const rec = await db.getReception(existing.id);
+              if (rec && (rec.status === 'ACCEPTE' || rec.ouvertLot1)) {
+                rejected.push({ id, reason: 'Suppression interdite sur un poste déjà accepté N3 ou ouvert Lot 1.' });
+                continue;
+              }
+            }
+            if (existing) {
+              await db.deleteEntity(id);
+              deleted += 1;
+            }
+          }
+        };
+
+        if (upserts.length || deletes.length) {
+          if (db.isAsync) await applyEntitySyncAsync();
+          else db.runInTransaction(applyEntitySyncSync);
         }
-        if (Array.isArray(body.anomalies)) {
-          const m = mergeRecordsById(db.getKv('anomalies', []), body.anomalies);
-          db.setKv('anomalies', m.merged);
-          rejected.push(...m.rejected);
+
+        if (Array.isArray(body.anomalies) && body.anomalies.length) {
+          const { clean, rejected: rej } = filterPhoneFreeRecords(body.anomalies);
+          if (clean.length) await db.upsertAnomaliesBatch(clean);
+          rejected.push(...rej);
         }
-        if (Array.isArray(body.reserves)) {
-          const m = mergeRecordsById(db.getKv('reserves', []), body.reserves);
-          db.setKv('reserves', m.merged);
-          rejected.push(...m.rejected);
+        if (Array.isArray(body.reserves) && body.reserves.length) {
+          const { clean, rejected: rej } = filterPhoneFreeRecords(body.reserves);
+          if (clean.length) await db.upsertReservesBatch(clean);
+          rejected.push(...rej);
         }
-        if (Array.isArray(body.risks)) {
-          const m = mergeRecordsById(db.getKv('risks', []), body.risks);
-          db.setKv('risks', m.merged);
-          rejected.push(...m.rejected);
+        if (Array.isArray(body.risks) && body.risks.length) {
+          const { clean, rejected: rej } = filterPhoneFreeRecords(body.risks);
+          if (clean.length) await db.upsertRisksBatch(clean);
+          rejected.push(...rej);
         }
-        if (Array.isArray(body.assignments)) {
-          const curList = db.getKv('assignments', []);
-          const curMap = new Map(curList.map((a) => [a.id, a]));
+        if (Array.isArray(body.assignments) && body.assignments.length) {
           const allowedIncoming = [];
+          const isSup = hasAnyRole(user, [...N1_ROLES, ...N3_ROLES]);
           for (const a of body.assignments) {
             if (!a || !a.id) continue;
-            const existing = curMap.get(a.id);
+            const existing = await db.getAssignment(a.id);
             if (!isWithinDelegation(user, a.delegation || existing?.delegation)) continue;
-            if (hasAnyRole(user, [...N1_ROLES, ...N3_ROLES])) {
+            if (isSup) {
               allowedIncoming.push(a);
             } else if (existing && (existing.assignedTo === user.username || (user.equipeCode && existing.equipeCode === user.equipeCode))) {
-              // Un agent ne peut mettre à jour que le statut et les notes de sa propre tournée
               const validStatus = ['EN_COURS', 'TERMINE', 'BLOQUE', 'ASSIGNE'].includes(a.status) ? a.status : existing.status;
               allowedIncoming.push({ ...existing, status: validStatus, notes: a.notes ?? existing.notes, updatedAt: a.updatedAt || new Date().toISOString(), updatedBy: user.username });
             }
           }
           if (allowedIncoming.length) {
-            const m = mergeRecordsById(curList, allowedIncoming);
-            db.setKv('assignments', m.merged);
-            rejected.push(...m.rejected);
+            const { clean, rejected: rej } = filterPhoneFreeRecords(allowedIncoming);
+            if (clean.length) await db.upsertAssignmentsBatch(clean);
+            rejected.push(...rej);
           }
         }
         if (body.hse && typeof body.hse === 'object' && body.hse.validated) {
@@ -543,9 +745,8 @@ export function createApiServer(opts = {}) {
               checkedCount: Object.values(body.hse.checked || {}).filter(Boolean).length,
               deviceId: body.deviceId || null,
             };
-            const m = mergeRecordsById(db.getKv('hseLogs', []), [entry]);
-            db.setKv('hseLogs', m.merged);
-            db.appendAudit({
+            await db.upsertHseLogsBatch([entry]);
+            await db.appendAudit({
               actor: user.username,
               role: user.role,
               action: 'HSE_SYNCED',
@@ -559,28 +760,27 @@ export function createApiServer(opts = {}) {
         if (body.receptions && typeof body.receptions === 'object') {
           for (const [k, v] of Object.entries(body.receptions)) {
             if (!v || typeof v !== 'object') continue;
-            const posteDel = db.getEntity(k)?.delegation || v.delegation;
+            const posteDel = (await db.getEntity(k))?.delegation || v.delegation;
             if (!canWriteReception(user, v, 'SYNC') || !isWithinDelegation(user, posteDel)) {
-              // Ignoré si le profil n'est pas habilité (ex. agent poussant un snapshot local)
               continue;
             }
-            db.setReception(k, v);
+            await db.setReception(k, v);
           }
         }
         if (body.n1Validations && typeof body.n1Validations === 'object' && hasAnyRole(user, N1_ROLES)) {
           for (const v of Object.values(body.n1Validations)) {
             if (!v || typeof v !== 'object') continue;
-            const posteDel = db.getEntity(v.posteId)?.delegation || v.delegation;
+            const posteDel = (await db.getEntity(v.posteId))?.delegation || v.delegation;
             if (!isWithinDelegation(user, posteDel)) continue;
-            db.setN1Validation(v);
+            await db.setN1Validation(v);
           }
         }
         if (body.qualityConfig && typeof body.qualityConfig === 'object' && hasAnyRole(user, N1_ROLES)) {
-          db.setKv('qualityConfig', body.qualityConfig);
+          await db.setKv('qualityConfig', body.qualityConfig);
         }
 
         if (accepted > 0 || deleted > 0) {
-          db.appendAudit({
+          await db.appendAudit({
             actor: user.username,
             role: user.role,
             action: 'SYNC_PUSH',
@@ -600,7 +800,7 @@ export function createApiServer(opts = {}) {
         const buf = Buffer.from(body.dataBase64, 'base64');
         const mimeType = body.mimeType || 'image/jpeg';
         const saved = await store.put(body.id, buf, mimeType);
-        db.savePhotoMeta({
+        await db.savePhotoMeta({
           id: body.id,
           fileName: body.fileName || `${body.id}.jpg`,
           capturedAt: body.capturedAt || new Date().toISOString(),
@@ -610,15 +810,15 @@ export function createApiServer(opts = {}) {
           lat: body.lat,
           lon: body.lon,
         });
-        return sendJson(res, { id: body.id, remoteUrl: `/api/photos/${encodeURIComponent(body.id)}`, sizeBytes: saved.sizeBytes });
+        return sendJson(res, { id: body.id, remoteUrl: `/api/photos/${encodeURIComponent(body.id)}`, sizeBytes: saved.sizeBytes, backend: saved.backend });
       }
 
       const photoMatch = pathname.match(/^\/api\/photos\/([^/]+)$/);
       if (photoMatch && req.method === 'GET') {
         const photoId = decodeURIComponent(photoMatch[1]);
         if (user.delegation !== 'ALL') {
-          const info = db.getPhotoAccessInfo(photoId);
-          const ownerDel = info.capturedBy ? db.getUser(info.capturedBy)?.delegation : null;
+          const info = await db.getPhotoAccessInfo(photoId);
+          const ownerDel = info.capturedBy ? (await db.getUser(info.capturedBy))?.delegation : null;
           const allowed =
             info.capturedBy === user.username ||
             info.delegations.includes(user.delegation) ||
@@ -629,7 +829,7 @@ export function createApiServer(opts = {}) {
         }
         const item = await store.get(photoId);
         if (!item) return sendJson(res, { error: 'Photo introuvable.' }, 404);
-        res.writeHead(200, { 'Content-Type': item.mimeType, ...buildCorsHeaders(req) });
+        res.writeHead(200, { 'Content-Type': item.mimeType, 'Cache-Control': 'private, max-age=86400', ...buildCorsHeaders(req) });
         return res.end(item.buffer);
       }
 
@@ -637,7 +837,7 @@ export function createApiServer(opts = {}) {
       if (pathname === '/api/n1/validate' && req.method === 'POST') {
         if (!hasAnyRole(user, N1_ROLES)) return sendJson(res, { error: 'Validation N1 réservée au Superviseur PROQUELEC.' }, 403);
         const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
-        const posteDel = db.getEntity(body.posteId)?.delegation || body.delegation;
+        const posteDel = (await db.getEntity(body.posteId))?.delegation || body.delegation;
         if (!isWithinDelegation(user, posteDel)) {
           return sendJson(res, { error: `Validation N1 refusée hors délégation (${user.delegation} uniquement).` }, 403);
         }
@@ -650,8 +850,8 @@ export function createApiServer(opts = {}) {
           comment: body.comment || '',
           blockingCount: Number(body.blockingCount || 0),
         };
-        db.setN1Validation(v);
-        db.appendAudit({
+        await db.setN1Validation(v);
+        await db.appendAudit({
           actor: user.username,
           role: user.role,
           action: v.validated ? 'N1_VALIDATE' : 'N1_REVOKE',
@@ -674,12 +874,12 @@ export function createApiServer(opts = {}) {
         if (!canWriteReception(user, record, body.action)) {
           return sendJson(res, { error: 'Action de réception non autorisée pour ce profil.' }, 403);
         }
-        const posteDel = db.getEntity(posteId)?.delegation || record.delegation;
+        const posteDel = (await db.getEntity(posteId))?.delegation || record.delegation;
         if (!isWithinDelegation(user, posteDel)) {
           return sendJson(res, { error: `Transition réception refusée hors délégation (${user.delegation} uniquement).` }, 403);
         }
-        db.setReception(posteId, record);
-        db.appendAudit({
+        await db.setReception(posteId, record);
+        await db.appendAudit({
           actor: user.username,
           role: user.role,
           action: `RECEPTION_${body.action}`,
@@ -690,15 +890,41 @@ export function createApiServer(opts = {}) {
         return sendJson(res, record);
       }
 
-      // Dedup Bloom filter & instant check
+      // Dedup Bloom filter (mis en cache + ETag 304 Not Modified + gzip pour 148 tablettes en 4G)
       if (pathname === '/api/dedup/bloom' && req.method === 'GET') {
-        const serials = db.listAllSerials();
-        return sendJson(res, buildSerializedBloomFilter(serials, 0.01));
+        const ver = String(await db.getSerialVersion());
+        const etag = `W/"bloom-${ver}"`;
+        if (req.headers['if-none-match'] === etag) {
+          res.writeHead(304, { ETag: etag, 'Cache-Control': 'private, max-age=300', ...buildCorsHeaders(req) });
+          return res.end();
+        }
+        if (bloomCache.version !== ver || !bloomCache.json) {
+          const total = await db.countSerials();
+          const built = !db.isAsync && typeof db.iterateSerials === 'function'
+            ? buildSerializedBloomFilter(db.iterateSerials(), 0.01, total)
+            : buildSerializedBloomFilter(await db.listAllSerials(), 0.01, total);
+          const json = JSON.stringify(built);
+          bloomCache = { version: ver, etag, json, gzip: null };
+        }
+        if (acceptsGzip(req) && bloomCache.json.length >= GZIP_THRESHOLD_BYTES) {
+          if (!bloomCache.gzip) bloomCache.gzip = zlib.gzipSync(Buffer.from(bloomCache.json, 'utf8'), { level: 6 });
+          res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Content-Encoding': 'gzip',
+            'Content-Length': String(bloomCache.gzip.length),
+            ETag: bloomCache.etag,
+            'Cache-Control': 'private, max-age=300',
+            Vary: 'Accept-Encoding',
+            ...buildCorsHeaders(req),
+          });
+          return res.end(bloomCache.gzip);
+        }
+        return sendJson(res, bloomCache.json, 200, req, { ETag: bloomCache.etag, 'Cache-Control': 'private, max-age=300' });
       }
       if (pathname === '/api/dedup/check' && req.method === 'GET') {
         const serial = url.searchParams.get('serial') || '';
         const exclude = url.searchParams.get('exclude') || '';
-        const conflict = db.checkSerialConflict(serial, exclude);
+        const conflict = await db.checkSerialConflict(serial, exclude);
         return sendJson(res, { serial, exists: Boolean(conflict), conflict });
       }
 
@@ -706,8 +932,8 @@ export function createApiServer(opts = {}) {
       if (pathname === '/api/config/quality' && req.method === 'PUT') {
         if (!hasAnyRole(user, N1_ROLES)) return sendJson(res, { error: 'Réservé Superviseur / Admin.' }, 403);
         const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
-        db.setKv('qualityConfig', body);
-        db.appendAudit({
+        await db.setKv('qualityConfig', body);
+        await db.appendAudit({
           actor: user.username,
           role: user.role,
           action: 'UPDATE_QUALITY_CONFIG',
@@ -718,23 +944,25 @@ export function createApiServer(opts = {}) {
         return sendJson(res, body);
       }
 
-      // Audit trail (hash-chained verification)
+      // Audit trail (hash-chained verification — streaming SQLite pour millions de lignes)
       if (pathname === '/api/audit' && req.method === 'GET') {
         if (!hasAnyRole(user, EXPORT_ROLES)) return sendJson(res, { error: 'Accès audit réservé.' }, 403, req);
         const limit = Math.min(5000, Math.max(1, Number(url.searchParams.get('limit') || 200)));
-        return sendJson(res, db.getAuditLogs(limit), 200, req);
+        const verifyParam = url.searchParams.get('verify');
+        const verify = verifyParam === '1' ? true : verifyParam === '0' ? false : undefined;
+        return sendJson(res, await db.getAuditLogs(limit, { verify }), 200, req);
       }
 
       // MDM remote wipe
       if (pathname === '/api/mdm/status' && req.method === 'GET') {
         const deviceId = url.searchParams.get('deviceId') || 'unknown';
-        return sendJson(res, db.getMdmStatus(deviceId));
+        return sendJson(res, await db.getMdmStatus(deviceId));
       }
       if (pathname === '/api/mdm/wipe-device' && req.method === 'POST') {
         if (!hasAnyRole(user, ['ADMIN_SIG'])) return sendJson(res, { error: 'Réservé ADMIN_SIG.' }, 403);
         const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
-        db.requestMdmWipe(body.deviceId, user.username, body.reason);
-        db.appendAudit({
+        await db.requestMdmWipe(body.deviceId, user.username, body.reason);
+        await db.appendAudit({
           actor: user.username,
           role: user.role,
           action: 'MDM_WIPE_REQUEST',
@@ -746,19 +974,24 @@ export function createApiServer(opts = {}) {
       }
       if (pathname === '/api/mdm/ack-wipe' && req.method === 'POST') {
         const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
-        db.ackMdmWipe(body.deviceId);
+        await db.ackMdmWipe(body.deviceId);
         return sendJson(res, { ok: true });
       }
 
-      // Exports (STRICT RBAC — agents terrain bloqués §6.4 CDP + isolation délégation)
+      // Exports (STRICT RBAC — agents terrain bloqués §6.4 CDP + isolation délégation + filtres poste/depart/bbox)
       if (pathname === '/api/exports/gpkg' && req.method === 'GET') {
         if (!hasAnyRole(user, EXPORT_ROLES)) return sendJson(res, { error: 'Export interdit au profil terrain (§6.4 CDP).' }, 403);
         const delScope = resolveExportDelegation(user, url.searchParams.get('delegation'));
         if (!delScope.ok) return sendJson(res, { error: delScope.error }, 403);
         const crs = url.searchParams.get('crs') === 'EPSG:32628' ? 'EPSG:32628' : 'EPSG:4326';
-        const entities = db.listEntities({ delegation: delScope.delegation });
+        const entities = await db.listEntities({
+          delegation: delScope.delegation,
+          posteId: url.searchParams.get('posteId') || undefined,
+          departId: url.searchParams.get('departId') || undefined,
+          bbox: url.searchParams.get('bbox') || undefined,
+        });
         const buf = buildGeoPackageBuffer(entities, crs);
-        db.appendAudit({ actor: user.username, role: user.role, action: 'EXPORT_GPKG', targetType: 'EXPORT', targetId: crs, summary: `Export GeoPackage (${entities.length} objets, ${crs}).` });
+        await db.appendAudit({ actor: user.username, role: user.role, action: 'EXPORT_GPKG', targetType: 'EXPORT', targetId: crs, summary: `Export GeoPackage (${entities.length} objets, ${crs}).` });
         res.writeHead(200, {
           'Content-Type': 'application/geopackage+sqlite3',
           'Content-Disposition': `attachment; filename="RGCS_Senelec_${crs.replace(':', '')}.gpkg"`,
@@ -772,7 +1005,12 @@ export function createApiServer(opts = {}) {
         const delScope = resolveExportDelegation(user, url.searchParams.get('delegation'));
         if (!delScope.ok) return sendJson(res, { error: delScope.error }, 403);
         const crs = url.searchParams.get('crs') === 'EPSG:32628' ? 'EPSG:32628' : 'EPSG:4326';
-        const entities = db.listEntities({ delegation: delScope.delegation });
+        const entities = await db.listEntities({
+          delegation: delScope.delegation,
+          posteId: url.searchParams.get('posteId') || undefined,
+          departId: url.searchParams.get('departId') || undefined,
+          bbox: url.searchParams.get('bbox') || undefined,
+        });
         const result = await exportFileGeodatabaseViaGdal(entities, crs);
         if (!result.available) return sendJson(res, result, 501);
         res.writeHead(200, {
@@ -783,16 +1021,46 @@ export function createApiServer(opts = {}) {
         return res.end(result.buffer);
       }
 
+      // Export GeoJSON en streaming (O(1) RAM même sur plusieurs millions d'objets + gzip)
       if (pathname === '/api/exports/geojson' && req.method === 'GET') {
         if (!hasAnyRole(user, EXPORT_ROLES)) return sendJson(res, { error: 'Export interdit au profil terrain (§6.4 CDP).' }, 403);
         const delScope = resolveExportDelegation(user, url.searchParams.get('delegation'));
         if (!delScope.ok) return sendJson(res, { error: delScope.error }, 403);
         const crs = url.searchParams.get('crs') === 'EPSG:32628' ? 'EPSG:32628' : 'EPSG:4326';
-        const entities = db.listEntities({ delegation: delScope.delegation });
-        return sendJson(res, entitiesToGeoJsonServer(entities, crs));
+        const filters = {
+          delegation: delScope.delegation,
+          posteId: url.searchParams.get('posteId') || undefined,
+          departId: url.searchParams.get('departId') || undefined,
+          type: url.searchParams.get('type') || undefined,
+          bbox: url.searchParams.get('bbox') || undefined,
+        };
+        const useGz = acceptsGzip(req);
+        const headers = {
+          'Content-Type': 'application/geo+json; charset=utf-8',
+          'Content-Disposition': `attachment; filename="RGCS_Senelec_${crs.replace(':', '')}.geojson"`,
+          Vary: 'Accept-Encoding',
+          ...buildCorsHeaders(req),
+        };
+        if (useGz) headers['Content-Encoding'] = 'gzip';
+        res.writeHead(200, headers);
+        const out = useGz ? zlib.createGzip({ level: 6 }) : res;
+        if (useGz) out.pipe(res);
+        out.write(`{"type":"FeatureCollection","crs":${JSON.stringify({ type: 'name', properties: { name: crs } })},"features":[`);
+        let first = true;
+        const writeChunk = async (str) => {
+          if (!out.write(str)) await new Promise((r) => out.once('drain', r));
+        };
+        for await (const entity of db.iterateEntities(filters)) {
+          const feat = entitiesToGeoJsonServer([entity], crs).features[0];
+          if (!feat) continue;
+          await writeChunk((first ? '' : ',') + JSON.stringify(feat));
+          first = false;
+        }
+        out.end(']}');
+        return;
       }
 
-      // OGC API - Features (conforme standard ouvert SIG — protégé RBAC + délégation)
+      // OGC API - Features (conforme standard ouvert SIG — paginé, bbox, numberMatched, links next/prev)
       if (pathname === '/api/ogc/collections' && req.method === 'GET') {
         if (!hasAnyRole(user, EXPORT_ROLES)) return sendJson(res, { error: 'Accès OGC API interdit au profil terrain (§6.4 CDP).' }, 403);
         return sendJson(res, {
@@ -811,8 +1079,24 @@ export function createApiServer(opts = {}) {
         if (!delScope.ok) return sendJson(res, { error: delScope.error }, 403);
         const type = decodeURIComponent(ogcMatch[1]);
         const limit = Math.min(5000, Math.max(1, Number(url.searchParams.get('limit') || 500)));
-        const entities = db.listEntities({ type, delegation: delScope.delegation, limit });
-        return sendJson(res, { ...entitiesToGeoJsonServer(entities, 'EPSG:4326'), numberReturned: entities.length }, 200, req);
+        const offset = Math.max(0, Number(url.searchParams.get('offset') || 0));
+        const bbox = url.searchParams.get('bbox') || undefined;
+        const page = await db.listEntitiesPaged({ type, delegation: delScope.delegation, bbox, limit, offset, order: 'asc' });
+        const baseQs = (off) => {
+          const p = new URLSearchParams({ limit: String(limit), offset: String(off) });
+          if (delScope.delegation !== 'ALL') p.set('delegation', delScope.delegation);
+          if (bbox) p.set('bbox', bbox);
+          return `/api/ogc/collections/${encodeURIComponent(type)}/items?${p.toString()}`;
+        };
+        const links = [{ rel: 'self', type: 'application/geo+json', href: baseQs(offset) }];
+        if (page.hasMore) links.push({ rel: 'next', type: 'application/geo+json', href: baseQs(offset + limit) });
+        if (offset > 0) links.push({ rel: 'prev', type: 'application/geo+json', href: baseQs(Math.max(0, offset - limit)) });
+        return sendJson(res, {
+          ...entitiesToGeoJsonServer(page.items, 'EPSG:4326'),
+          numberMatched: page.total,
+          numberReturned: page.items.length,
+          links,
+        }, 200, req);
       }
 
       // Offline MBTiles pack generator (conteneur SQLite MBTiles 1.3)
@@ -828,10 +1112,12 @@ export function createApiServer(opts = {}) {
         return res.end(buf);
       }
 
-      // Workforce (assignation & suivi de tournées terrain)
+      // Workforce (assignation & suivi de tournées terrain — table SQL indexée)
       if (pathname === '/api/workforce/assignments' && req.method === 'GET') {
-        const list = db.getKv('assignments', []);
-        const scoped = user.delegation === 'ALL' ? list : list.filter((a) => isWithinDelegation(user, a?.delegation) || a?.assignedTo === user.username);
+        const status = url.searchParams.get('status') || null;
+        const limit = Math.min(5000, Math.max(1, Number(url.searchParams.get('limit') || 1000)));
+        const offset = Math.max(0, Number(url.searchParams.get('offset') || 0));
+        const scoped = await db.listAssignments({ delegation: user.delegation, assignedTo: user.username, status, limit, offset });
         return sendJson(res, { assignments: scoped }, 200, req);
       }
       if (pathname === '/api/workforce/assignments' && req.method === 'POST') {
@@ -843,16 +1129,14 @@ export function createApiServer(opts = {}) {
         if (!isWithinDelegation(user, body.delegation)) return sendJson(res, { error: `Hors délégation (${user.delegation}).` }, 403, req);
         const nowIso = new Date().toISOString();
         const rec = { ...body, updatedAt: nowIso, updatedBy: user.username, createdAt: body.createdAt || nowIso, createdBy: body.createdBy || user.username };
-        const m = mergeRecordsById(db.getKv('assignments', []), [rec]);
-        db.setKv('assignments', m.merged);
-        db.appendAudit({ actor: user.username, role: user.role, action: 'WORKFORCE_SAVE', targetType: 'ASSIGNMENT', targetId: rec.id, summary: `Tournée ${rec.title} (${rec.status}) → ${rec.assignedTo || 'non assignée'}.` });
+        await db.upsertAssignment(rec);
+        await db.appendAudit({ actor: user.username, role: user.role, action: 'WORKFORCE_SAVE', targetType: 'ASSIGNMENT', targetId: rec.id, summary: `Tournée ${rec.title} (${rec.status}) → ${rec.assignedTo || 'non assignée'}.` });
         return sendJson(res, { assignment: rec }, 200, req);
       }
       const wfMatch = pathname.match(/^\/api\/workforce\/assignments\/([^/]+)$/);
       if (wfMatch && req.method === 'PUT') {
         const id = decodeURIComponent(wfMatch[1]);
-        const list = db.getKv('assignments', []);
-        const existing = list.find((a) => a.id === id);
+        const existing = await db.getAssignment(id);
         if (!existing) return sendJson(res, { error: 'Tournée introuvable.' }, 404, req);
         if (!isWithinDelegation(user, existing.delegation) && existing.assignedTo !== user.username) {
           return sendJson(res, { error: 'Accès hors périmètre.' }, 403, req);
@@ -868,17 +1152,32 @@ export function createApiServer(opts = {}) {
         const updated = isSup
           ? { ...existing, ...body, id, updatedAt: nowIso, updatedBy: user.username }
           : { ...existing, status: ['EN_COURS', 'TERMINE', 'BLOQUE', 'ASSIGNE'].includes(body.status) ? body.status : existing.status, notes: body.notes ?? existing.notes, updatedAt: nowIso, updatedBy: user.username };
-        db.setKv('assignments', list.map((a) => (a.id === id ? updated : a)));
-        db.appendAudit({ actor: user.username, role: user.role, action: 'WORKFORCE_UPDATE', targetType: 'ASSIGNMENT', targetId: id, summary: `Tournée ${id} → ${updated.status}.` });
+        await db.upsertAssignment(updated);
+        await db.appendAudit({ actor: user.username, role: user.role, action: 'WORKFORCE_UPDATE', targetType: 'ASSIGNMENT', targetId: id, summary: `Tournée ${id} → ${updated.status}.` });
         return sendJson(res, { assignment: updated }, 200, req);
       }
 
-      // CRM H2MC (réconciliation abonnés — réservé EXPORT_ROLES, zéro téléphone ni donnée commerciale)
+      // CRM H2MC (réconciliation abonnés — table SQL indexée 2,3M+, paginée, zéro téléphone ni donnée commerciale)
       if (pathname === '/api/crm/records' && req.method === 'GET') {
         if (!hasAnyRole(user, EXPORT_ROLES)) return sendJson(res, { error: 'Accès CRM H2MC réservé.' }, 403, req);
-        const all = db.getKv('crmRecords', []);
-        const scoped = user.delegation === 'ALL' ? all : all.filter((c) => isWithinDelegation(user, c?.delegation));
-        return sendJson(res, { records: scoped }, 200, req);
+        const reqDel = url.searchParams.get('delegation');
+        const delegation = user.delegation === 'ALL' ? (reqDel || 'ALL') : user.delegation;
+        const search = url.searchParams.get('search') || '';
+        const limit = Math.min(5000, Math.max(1, Number(url.searchParams.get('limit') || 500)));
+        const offset = Math.max(0, Number(url.searchParams.get('offset') || 0));
+        const page = await db.listCrmPaged({ delegation, search, limit, offset });
+        return sendJson(res, page, 200, req);
+      }
+      if (pathname === '/api/crm/reconciliation' && req.method === 'GET') {
+        if (!hasAnyRole(user, EXPORT_ROLES)) return sendJson(res, { error: 'Accès CRM H2MC réservé.' }, 403, req);
+        const reqDel = url.searchParams.get('delegation');
+        const delegation = user.delegation === 'ALL' ? (reqDel || 'ALL') : user.delegation;
+        const status = url.searchParams.get('status') || 'ALL';
+        const search = url.searchParams.get('search') || '';
+        const limit = Math.min(1000, Math.max(1, Number(url.searchParams.get('limit') || 100)));
+        const offset = Math.max(0, Number(url.searchParams.get('offset') || 0));
+        const result = await db.reconcileCrm({ delegation, status, search, limit, offset });
+        return sendJson(res, result, 200, req);
       }
       if (pathname === '/api/crm/import' && req.method === 'POST') {
         if (!hasAnyRole(user, EXPORT_ROLES)) return sendJson(res, { error: 'Import CRM H2MC réservé.' }, 403, req);
@@ -891,7 +1190,6 @@ export function createApiServer(opts = {}) {
           const serial = String(r?.numeroCompteur || '').trim().toUpperCase();
           if (!serial) { rejectedCount += 1; continue; }
           if (r.delegation && !isWithinDelegation(user, r.delegation)) { rejectedCount += 1; continue; }
-          // Whitelist stricte des champs techniques (zéro téléphone, zéro champ commercial)
           const item = {
             id: `CRM-${serial}`,
             numeroCompteur: serial,
@@ -910,12 +1208,10 @@ export function createApiServer(opts = {}) {
           if (phoneCheck) { rejectedCount += 1; continue; }
           clean.push(item);
         }
-        const crmMap = new Map(db.getKv('crmRecords', []).map((x) => [x.id, x]));
-        for (const item of clean) crmMap.set(item.id, item);
-        const mergedCrm = Array.from(crmMap.values());
-        db.setKv('crmRecords', mergedCrm);
-        db.appendAudit({ actor: user.username, role: user.role, action: 'CRM_IMPORT', targetType: 'CRM_H2MC', targetId: `${clean.length}`, summary: `Import CRM H2MC : ${clean.length} fiche(s) acceptée(s), ${rejectedCount} écartée(s).` });
-        return sendJson(res, { imported: clean.length, total: mergedCrm.length, rejectedCount }, 200, req);
+        const imported = await db.upsertCrmBatch(clean);
+        const total = await db.countCrm();
+        await db.appendAudit({ actor: user.username, role: user.role, action: 'CRM_IMPORT', targetType: 'CRM_H2MC', targetId: `${imported}`, summary: `Import CRM H2MC : ${imported} fiche(s) acceptée(s), ${rejectedCount} écartée(s).` });
+        return sendJson(res, { imported, total, rejectedCount }, 200, req);
       }
 
       // ArcGIS OAuth2 PKCE token exchange / refresh (avec protection SSRF)
@@ -967,7 +1263,7 @@ export function createApiServer(opts = {}) {
         if (op === 'pull') return sendJson(res, await queryArcGisLayerAll({ ...body, featureServerUrl: targetUrl }));
         if (op === 'push') {
           const r = await applyArcGisEdits({ ...body, featureServerUrl: targetUrl });
-          db.appendAudit({ actor: user.username, role: user.role, action: 'ARCGIS_APPLY_EDITS', targetType: 'LAYER', targetId: String(body.layerId ?? 0), summary: `applyEdits vers ${targetUrl} (${(body.adds || []).length} ajouts, ${(body.updates || []).length} màj).` });
+          await db.appendAudit({ actor: user.username, role: user.role, action: 'ARCGIS_APPLY_EDITS', targetType: 'LAYER', targetId: String(body.layerId ?? 0), summary: `applyEdits vers ${targetUrl} (${(body.adds || []).length} ajouts, ${(body.updates || []).length} màj).` });
           return sendJson(res, r);
         }
         if (op === 'attachment') {
@@ -979,25 +1275,42 @@ export function createApiServer(opts = {}) {
 
       sendJson(res, { error: `Route non trouvée : ${req.method} ${pathname}` }, 404);
     } catch (err) {
-      sendJson(res, { error: err?.message || 'Erreur interne serveur.' }, 500);
+      if (!res.headersSent) sendJson(res, { error: err?.message || 'Erreur interne serveur.' }, 500);
+      else res.end();
     }
+  });
+
+  // Réglages TCP/HTTP haute concurrence (148+ tablettes keep-alive derrière reverse proxy)
+  server.keepAliveTimeout = 65000;
+  server.headersTimeout = 66000;
+  server.requestTimeout = 120000;
+  server.maxRequestsPerSocket = 1000;
+  server.on('connection', (sock) => {
+    activeConnections += 1;
+    sock.on('close', () => { activeConnections = Math.max(0, activeConnections - 1); });
   });
 
   const closeAll = async () => {
     await new Promise((r) => server.close(() => r()));
     if (mockArcgis) await new Promise((r) => mockArcgis.server.close(() => r()));
-    db.close();
+    await db.close();
   };
 
   return { server, db, store, closeAll };
 }
 
-// Lancement direct en mode CLI
+export async function createApiServerAsync(opts = {}) {
+  assertProductionAuthConfig();
+  const db = opts.db || await createDatabase(opts);
+  return createApiServer({ ...opts, db });
+}
+
+// Lancement direct en mode CLI (bascule automatiquement sur PostgreSQL/PostGIS si DATABASE_URL est défini)
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const port = Number(process.env.PORT || 8787);
   const host = process.env.HOST || '0.0.0.0';
-  const { server } = createApiServer();
+  const { server, db, store } = await createApiServerAsync();
   server.listen(port, host, () => {
-    console.log(`[RGCS API] Listening on http://${host}:${port}`);
+    console.log(`[RGCS API] Listening on http://${host}:${port} (db=${db.engine}, photos=${store.backend})`);
   });
 }

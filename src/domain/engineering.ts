@@ -282,22 +282,67 @@ export function generateWoyofalSerial(existingSet?: Set<string>): string {
   return `041${String(Date.now()).slice(-8)}`;
 }
 
+const seqHintsBySet = new WeakMap<Set<string>, Map<string, number>>();
+let fallbackRandomSeq = 0;
+
+function randomBase36(len = 4): string {
+  const bytes = new Uint8Array(len);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < len; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  let out = '';
+  for (let i = 0; i < len; i += 1) out += (bytes[i] % 36).toString(36).toUpperCase();
+  return out;
+}
+
+/**
+ * Génère un identifiant unique sans plafond (capacité > 2,3M objets, O(1) amorti).
+ * - Option `deviceTag` : isole chaque tablette hors-ligne (0 collision sur 148 tablettes).
+ * - Au-delà de 999 999 séquentiels (ou en cas de collision dense), bascule vers un suffixe
+ *   base36 horodaté + compteur + aléa CSPRNG (illimité).
+ */
 export function generateEntityId(
   typeKey: ObjectTypeKey,
   delegation: DelegationCode,
   existingIds: Set<string>,
-  customPrefix?: string
+  customPrefix?: string,
+  deviceTag?: string
 ): string {
   const def = OBJECT_TYPE_MAP[typeKey];
   const prefix = customPrefix || def?.prefix || 'OBJ';
   const delCode = delegation === 'Dakar' ? 'DKR' : sanitizeToken(delegation).slice(0, 4) || 'SN';
-  let seq = 1;
-  while (seq < 99999) {
-    const candidate = `${prefix}-${delCode}-${String(seq).padStart(3, '0')}`;
-    if (!existingIds.has(candidate)) return candidate;
-    seq += 1;
+  const tag = deviceTag ? `-${deviceTag.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(-4)}` : '';
+  const bucketKey = `${prefix}-${delCode}${tag}`;
+
+  let hintMap = seqHintsBySet.get(existingIds);
+  if (!hintMap) {
+    hintMap = new Map<string, number>();
+    seqHintsBySet.set(existingIds, hintMap);
   }
-  return `${prefix}-${delCode}-${Date.now().toString().slice(-5)}`;
+  let seq = hintMap.get(bucketKey) || 1;
+  let probes = 0;
+  while (seq <= 999999 && probes < 64) {
+    const candidate = `${bucketKey}-${String(seq).padStart(3, '0')}`;
+    seq += 1;
+    probes += 1;
+    if (!existingIds.has(candidate)) {
+      hintMap.set(bucketKey, seq);
+      return candidate;
+    }
+  }
+  for (let attempt = 0; attempt < 32; attempt += 1) {
+    fallbackRandomSeq = (fallbackRandomSeq + 1) % 46656;
+    const ts = Date.now().toString(36).toUpperCase();
+    const c = fallbackRandomSeq.toString(36).toUpperCase().padStart(3, '0');
+    const candidate = `${bucketKey}-${ts}${c}${randomBase36(4)}`;
+    if (!existingIds.has(candidate)) {
+      hintMap.set(bucketKey, 1000000);
+      return candidate;
+    }
+  }
+  return `${bucketKey}-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 10).toUpperCase()}`;
 }
 
 export function resolveFKChain(entity: NetworkEntity, entityMap: Map<string, NetworkEntity>): FKChain {

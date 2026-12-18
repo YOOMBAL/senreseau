@@ -18,15 +18,18 @@ function hash32(str, seed) {
   return fmix32(h);
 }
 
-export function buildSerializedBloomFilter(serials, falsePositiveRate = 0.01) {
-  const n = Math.max(100, serials.length);
+export function buildSerializedBloomFilter(serials, falsePositiveRate = 0.01, expectedCount = null) {
+  const hint = typeof expectedCount === 'number' && expectedCount >= 0 ? expectedCount : (Array.isArray(serials) ? serials.length : 100);
+  const n = Math.max(100, hint);
   const p = Math.min(0.5, Math.max(1e-6, falsePositiveRate));
   const bitCount = Math.ceil((-n * Math.log(p)) / (Math.LN2 * Math.LN2));
   const hashCount = Math.max(1, Math.round((bitCount / n) * Math.LN2));
   const bytes = new Uint8Array(Math.ceil(bitCount / 8));
+  let itemCount = 0;
 
   for (const raw of serials) {
     if (!raw) continue;
+    itemCount += 1;
     const norm = String(raw).trim().toUpperCase();
     const h1 = hash32(norm, 0x811c9dc5) >>> 0;
     const h2 = (hash32(norm, 0x9e3779b9) | 1) >>> 0;
@@ -38,7 +41,7 @@ export function buildSerializedBloomFilter(serials, falsePositiveRate = 0.01) {
   return {
     bitCount,
     hashCount,
-    itemCount: serials.length,
+    itemCount,
     bytesBase64: Buffer.from(bytes).toString('base64'),
   };
 }
