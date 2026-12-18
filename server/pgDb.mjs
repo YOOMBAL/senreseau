@@ -83,8 +83,8 @@ export class PgRgcsDatabase {
 
   async _seedDemoUsers() {
     if (process.env.NODE_ENV === 'production' || process.env.RGCS_ALLOW_DEMO_USERS === 'false') return;
-    const { rows } = await this.pool.query('SELECT COUNT(*)::int AS c FROM rgcs_users');
-    if (rows[0].c > 0) return;
+    const { rows } = await this.pool.query('SELECT COUNT(*)::bigint AS c FROM rgcs_users');
+    if (Number(rows[0].c) > 0) return;
     const seed = getDemoUsersSeed();
     if (!seed.length) return;
     for (const u of seed) {
@@ -202,7 +202,7 @@ export class PgRgcsDatabase {
   }
 
   async getAuditLogs(limit = 200, opts = {}) {
-    const total = (await this.pool.query('SELECT COUNT(*)::int AS c FROM rgcs_audit_logs')).rows[0].c;
+    const total = Number((await this.pool.query('SELECT COUNT(*)::bigint AS c FROM rgcs_audit_logs')).rows[0].c);
     let chainValid = true;
     if (opts.verify === true || (opts.verify !== false && total <= 5000)) {
       const { rows } = await this.pool.query('SELECT timestamp, actor, role, action, target_type, target_id, summary, prev_hash, hash FROM rgcs_audit_logs ORDER BY seq ASC');
@@ -309,31 +309,34 @@ export class PgRgcsDatabase {
   async countEntities(filters = {}) {
     const { cte, clauses, args } = this._buildEntityFilterSql(filters);
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
-    const { rows } = await this.pool.query(`${cte} SELECT COUNT(*)::int AS c FROM rgcs_entities e ${where}`, args);
-    return rows[0].c;
+    const { rows } = await this.pool.query(`${cte} SELECT COUNT(*)::bigint AS c FROM rgcs_entities e ${where}`, args);
+    return Number(rows[0].c);
   }
 
-  async countSerials() {
-    return (await this.pool.query('SELECT COUNT(*)::int AS c FROM rgcs_serial_index')).rows[0].c;
+  async countSerials(delegation = 'ALL') {
+    if (delegation && delegation !== 'ALL') {
+      return Number((await this.pool.query('SELECT COUNT(*)::bigint AS c FROM rgcs_serial_index WHERE delegation = $1', [delegation])).rows[0].c);
+    }
+    return Number((await this.pool.query('SELECT COUNT(*)::bigint AS c FROM rgcs_serial_index')).rows[0].c);
   }
 
   async countPhotos() {
-    return (await this.pool.query('SELECT COUNT(*)::int AS c FROM rgcs_photos_meta')).rows[0].c;
+    return Number((await this.pool.query('SELECT COUNT(*)::bigint AS c FROM rgcs_photos_meta')).rows[0].c);
   }
 
   async countCrm(filters = {}) {
     if (filters.delegation && filters.delegation !== 'ALL') {
-      return (await this.pool.query('SELECT COUNT(*)::int AS c FROM rgcs_crm_h2mc WHERE delegation = $1', [filters.delegation])).rows[0].c;
+      return Number((await this.pool.query('SELECT COUNT(*)::bigint AS c FROM rgcs_crm_h2mc WHERE delegation = $1', [filters.delegation])).rows[0].c);
     }
-    return (await this.pool.query('SELECT COUNT(*)::int AS c FROM rgcs_crm_h2mc')).rows[0].c;
+    return Number((await this.pool.query('SELECT COUNT(*)::bigint AS c FROM rgcs_crm_h2mc')).rows[0].c);
   }
 
   async getEntityCountsByType(delegation = 'ALL') {
     const { rows } = delegation && delegation !== 'ALL'
-      ? await this.pool.query('SELECT type, COUNT(*)::int AS c FROM rgcs_entities WHERE delegation = $1 GROUP BY type', [delegation])
-      : await this.pool.query('SELECT type, COUNT(*)::int AS c FROM rgcs_entities GROUP BY type');
+      ? await this.pool.query('SELECT type, COUNT(*)::bigint AS c FROM rgcs_entities WHERE delegation = $1 GROUP BY type', [delegation])
+      : await this.pool.query('SELECT type, COUNT(*)::bigint AS c FROM rgcs_entities GROUP BY type');
     const out = {};
-    for (const r of rows) out[r.type] = r.c;
+    for (const r of rows) out[r.type] = Number(r.c);
     return out;
   }
 
@@ -494,8 +497,29 @@ export class PgRgcsDatabase {
     return (await this.pool.query('SELECT serial FROM rgcs_serial_index')).rows.map((r) => r.serial);
   }
 
+  async *iterateSerials(delegation = 'ALL', batchSize = 10000) {
+    const lim = Math.max(100, Math.min(50000, Number(batchSize) || 10000));
+    let lastSerial = '';
+    const hasDel = Boolean(delegation && delegation !== 'ALL');
+    while (true) {
+      const { rows } = hasDel
+        ? await this.pool.query(
+            'SELECT serial FROM rgcs_serial_index WHERE delegation = $1 AND serial > $2 ORDER BY serial ASC LIMIT $3',
+            [delegation, lastSerial, lim]
+          )
+        : await this.pool.query(
+            'SELECT serial FROM rgcs_serial_index WHERE serial > $1 ORDER BY serial ASC LIMIT $2',
+            [lastSerial, lim]
+          );
+      if (!rows.length) break;
+      for (const r of rows) yield r.serial;
+      lastSerial = rows[rows.length - 1].serial;
+      if (rows.length < lim) break;
+    }
+  }
+
   async getSerialVersion() {
-    const { rows } = await this.pool.query('SELECT COUNT(*)::int AS c, MAX(updated_at) AS m FROM rgcs_serial_index');
+    const { rows } = await this.pool.query('SELECT COUNT(*)::bigint AS c, MAX(updated_at) AS m FROM rgcs_serial_index');
     return `${rows[0].c}-${rows[0].m ? new Date(rows[0].m).getTime() : 0}`;
   }
 
@@ -726,7 +750,7 @@ export class PgRgcsDatabase {
       clauses.push(`(numero_compteur ILIKE ${p} OR police_abonnement ILIKE ${p} OR quartier ILIKE ${p} OR agence ILIKE ${p})`);
     }
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
-    const total = (await this.pool.query(`SELECT COUNT(*)::int AS c FROM rgcs_crm_h2mc ${where}`, args)).rows[0].c;
+    const total = Number((await this.pool.query(`SELECT COUNT(*)::bigint AS c FROM rgcs_crm_h2mc ${where}`, args)).rows[0].c);
     const lim = Math.max(1, Math.min(5000, Number(limit) || 200));
     const off = Math.max(0, Number(offset) || 0);
     const { rows } = await this.pool.query(`SELECT * FROM rgcs_crm_h2mc ${where} ORDER BY numero_compteur ASC LIMIT ${add(lim)} OFFSET ${add(off)}`, args);
@@ -736,12 +760,12 @@ export class PgRgcsDatabase {
   async reconcileCrm({ delegation = 'ALL', status = 'ALL', search = '', limit = 100, offset = 0 } = {}) {
     const hasDel = Boolean(delegation && delegation !== 'ALL');
     const delArgs = hasDel ? [delegation] : [];
-    const totalCrm = (await this.pool.query(`SELECT COUNT(*)::int AS c FROM rgcs_crm_h2mc ${hasDel ? 'WHERE delegation = $1' : ''}`, delArgs)).rows[0].c;
-    const totalFieldMeters = (await this.pool.query(`SELECT COUNT(*)::int AS c FROM rgcs_serial_index ${hasDel ? 'WHERE delegation = $1' : ''}`, delArgs)).rows[0].c;
-    const matched = (await this.pool.query(`SELECT COUNT(*)::int AS c FROM rgcs_crm_h2mc c INNER JOIN rgcs_serial_index s ON s.serial = c.numero_compteur WHERE (c.delegation IS NULL OR s.delegation = c.delegation) ${hasDel ? 'AND c.delegation = $1' : ''}`, delArgs)).rows[0].c;
-    const mismatch = (await this.pool.query(`SELECT COUNT(*)::int AS c FROM rgcs_crm_h2mc c INNER JOIN rgcs_serial_index s ON s.serial = c.numero_compteur WHERE c.delegation IS NOT NULL AND s.delegation <> c.delegation ${hasDel ? 'AND c.delegation = $1' : ''}`, delArgs)).rows[0].c;
+    const totalCrm = Number((await this.pool.query(`SELECT COUNT(*)::bigint AS c FROM rgcs_crm_h2mc ${hasDel ? 'WHERE delegation = $1' : ''}`, delArgs)).rows[0].c);
+    const totalFieldMeters = Number((await this.pool.query(`SELECT COUNT(*)::bigint AS c FROM rgcs_serial_index ${hasDel ? 'WHERE delegation = $1' : ''}`, delArgs)).rows[0].c);
+    const matched = Number((await this.pool.query(`SELECT COUNT(*)::bigint AS c FROM rgcs_crm_h2mc c INNER JOIN rgcs_serial_index s ON s.serial = c.numero_compteur WHERE (c.delegation IS NULL OR s.delegation = c.delegation) ${hasDel ? 'AND c.delegation = $1' : ''}`, delArgs)).rows[0].c);
+    const mismatch = Number((await this.pool.query(`SELECT COUNT(*)::bigint AS c FROM rgcs_crm_h2mc c INNER JOIN rgcs_serial_index s ON s.serial = c.numero_compteur WHERE c.delegation IS NOT NULL AND s.delegation <> c.delegation ${hasDel ? 'AND c.delegation = $1' : ''}`, delArgs)).rows[0].c);
     const crmOnly = Math.max(0, totalCrm - matched - mismatch);
-    const fieldOnly = (await this.pool.query(`SELECT COUNT(*)::int AS c FROM rgcs_serial_index s LEFT JOIN rgcs_crm_h2mc c ON c.numero_compteur = s.serial WHERE c.numero_compteur IS NULL ${hasDel ? 'AND s.delegation = $1' : ''}`, delArgs)).rows[0].c;
+    const fieldOnly = Number((await this.pool.query(`SELECT COUNT(*)::bigint AS c FROM rgcs_serial_index s LEFT JOIN rgcs_crm_h2mc c ON c.numero_compteur = s.serial WHERE c.numero_compteur IS NULL ${hasDel ? 'AND s.delegation = $1' : ''}`, delArgs)).rows[0].c);
     const matchRatePct = totalCrm > 0 ? Math.round(((matched + mismatch) / totalCrm) * 1000) / 10 : 0;
 
     const want = String(status || 'ALL').toUpperCase();
@@ -760,7 +784,7 @@ export class PgRgcsDatabase {
     }
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
     const base = `FROM rgcs_crm_h2mc c FULL OUTER JOIN rgcs_serial_index s ON s.serial = c.numero_compteur ${where}`;
-    const total = (await this.pool.query(`SELECT COUNT(*)::int AS c ${base}`, args)).rows[0].c;
+    const total = Number((await this.pool.query(`SELECT COUNT(*)::bigint AS c ${base}`, args)).rows[0].c);
     const lim = Math.max(1, Math.min(1000, Number(limit) || 100));
     const off = Math.max(0, Number(offset) || 0);
     const { rows: raw } = await this.pool.query(

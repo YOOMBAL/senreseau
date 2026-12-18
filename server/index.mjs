@@ -22,7 +22,7 @@ import {
   verifyPassword,
 } from './auth.mjs';
 import { RgcsDatabase } from './db.mjs';
-import { buildSerializedBloomFilter } from './dedup.mjs';
+import { buildSerializedBloomFilter, buildSerializedBloomFilterAsync } from './dedup.mjs';
 import {
   buildGeoPackageBuffer,
   buildMbTilesBuffer,
@@ -188,8 +188,8 @@ export function createApiServer(opts = {}) {
   const db = opts.db || new RgcsDatabase(dbPath);
   const store = opts.store || new PhotoObjectStore(opts.photosDir || path.join(dataDir, 'photos'));
 
-  // Cache mémoire du filtre de Bloom (invalidé par version de serial_index + ETag 304)
-  let bloomCache = { version: '', etag: '', json: '', gzip: null };
+  // Cache mémoire du filtre de Bloom par périmètre (max 16 entrées, invalidé par version de serial_index + ETag 304)
+  const bloomCache = new Map();
   let activeConnections = 0;
 
   // Révocation JWT (persistée en base pour cohérence multi-workers + cache mémoire rapide)
@@ -890,36 +890,49 @@ export function createApiServer(opts = {}) {
         return sendJson(res, record);
       }
 
-      // Dedup Bloom filter (mis en cache + ETag 304 Not Modified + gzip pour 148 tablettes en 4G)
+      // Dedup Bloom filter (streaming O(1) RAM SQLite & PostGIS + cache par délégation + ETag 304 + gzip)
       if (pathname === '/api/dedup/bloom' && req.method === 'GET') {
+        const reqDel = url.searchParams.get('delegation');
+        const scopeDel = reqDel && reqDel !== 'ALL' ? reqDel : 'ALL';
+        const rawFp = Number(url.searchParams.get('fp') || 0.01);
+        const fp = Number.isFinite(rawFp) ? Math.min(0.2, Math.max(0.001, rawFp)) : 0.01;
         const ver = String(await db.getSerialVersion());
-        const etag = `W/"bloom-${ver}"`;
+        const cacheKey = `${scopeDel}|${fp}`;
+        const etag = `W/"bloom-${scopeDel}-${fp}-${ver}"`;
         if (req.headers['if-none-match'] === etag) {
           res.writeHead(304, { ETag: etag, 'Cache-Control': 'private, max-age=300', ...buildCorsHeaders(req) });
           return res.end();
         }
-        if (bloomCache.version !== ver || !bloomCache.json) {
-          const total = await db.countSerials();
-          const built = !db.isAsync && typeof db.iterateSerials === 'function'
-            ? buildSerializedBloomFilter(db.iterateSerials(), 0.01, total)
-            : buildSerializedBloomFilter(await db.listAllSerials(), 0.01, total);
+        let entry = bloomCache.get(cacheKey);
+        if (!entry || entry.version !== ver || !entry.json) {
+          const total = await db.countSerials(scopeDel);
+          const built = typeof db.iterateSerials === 'function'
+            ? (db.isAsync
+                ? await buildSerializedBloomFilterAsync(db.iterateSerials(scopeDel), fp, total)
+                : buildSerializedBloomFilter(db.iterateSerials(scopeDel), fp, total))
+            : buildSerializedBloomFilter(await db.listAllSerials(), fp, total);
           const json = JSON.stringify(built);
-          bloomCache = { version: ver, etag, json, gzip: null };
+          if (bloomCache.size >= 16 && !bloomCache.has(cacheKey)) {
+            const oldestKey = bloomCache.keys().next().value;
+            if (oldestKey !== undefined) bloomCache.delete(oldestKey);
+          }
+          entry = { version: ver, etag, json, gzip: null };
+          bloomCache.set(cacheKey, entry);
         }
-        if (acceptsGzip(req) && bloomCache.json.length >= GZIP_THRESHOLD_BYTES) {
-          if (!bloomCache.gzip) bloomCache.gzip = zlib.gzipSync(Buffer.from(bloomCache.json, 'utf8'), { level: 6 });
+        if (acceptsGzip(req) && entry.json.length >= GZIP_THRESHOLD_BYTES) {
+          if (!entry.gzip) entry.gzip = zlib.gzipSync(Buffer.from(entry.json, 'utf8'), { level: 6 });
           res.writeHead(200, {
             'Content-Type': 'application/json; charset=utf-8',
             'Content-Encoding': 'gzip',
-            'Content-Length': String(bloomCache.gzip.length),
-            ETag: bloomCache.etag,
+            'Content-Length': String(entry.gzip.length),
+            ETag: entry.etag,
             'Cache-Control': 'private, max-age=300',
             Vary: 'Accept-Encoding',
             ...buildCorsHeaders(req),
           });
-          return res.end(bloomCache.gzip);
+          return res.end(entry.gzip);
         }
-        return sendJson(res, bloomCache.json, 200, req, { ETag: bloomCache.etag, 'Cache-Control': 'private, max-age=300' });
+        return sendJson(res, entry.json, 200, req, { ETag: entry.etag, 'Cache-Control': 'private, max-age=300' });
       }
       if (pathname === '/api/dedup/check' && req.method === 'GET') {
         const serial = url.searchParams.get('serial') || '';

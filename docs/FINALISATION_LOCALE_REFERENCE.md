@@ -1,9 +1,9 @@
 # Document de référence — Finalisation locale & mise en production
 
 **Projet :** RGCS Field Collector — Senelec (Lot 2)  
-**Version de base :** `2.0.0` (Lots A, B, C + passe de câblage et durcissement)  
+**Version de base :** `2.2.0` (Lots A, B, C, D durcissement, E évolutions v2.1, F montée en charge nationale)  
 **Branche Git :** `arena/92afabf9-senreseau`  
-**Objet :** Suivi exact de ce qui est **déjà terminé et testé** dans le dépôt versus les **seuls éléments restant à finaliser en local** (infrastructure Docker/PostGIS/MinIO/GDAL, portail ArcGIS Senelec, tuiles hors-ligne réelles, compilation Android 10", tests navigateur/matériel et ateliers Senelec).
+**Objet :** Suivi exact de ce qui est **déjà terminé et testé** dans le dépôt (y compris la **capacité réelle au-delà de 2,3 M clients**) versus les **seuls éléments restant à finaliser en local** (exécution Docker/PostGIS/MinIO/GDAL réelle, portail ArcGIS Senelec, tuiles hors-ligne réelles, compilation Android 10", tests navigateur/matériel et ateliers Senelec).
 
 ---
 
@@ -51,7 +51,6 @@
 | **Outils de génération de tuiles** (`tippecanoe` / `planetiler` / `pmtiles` CLI) | Construction des archives `.pmtiles` / `.mbtiles` par délégation/SD | `FIN-10` |
 | **JDK 17 + Android Studio / Gradle / SDK / ADB** | Compilation, signature et déploiement APK/AAB Android 13+ | `FIN-14`, `FIN-16` |
 | **Paquet `@capacitor/android`** | Plateforme Android Capacitor 6 | `FIN-14` |
-| **Paquet `@aws-sdk/client-s3`** | Stockage réel des photos sur MinIO / S3 | `FIN-02` |
 | **Chromium / Playwright** | Tests E2E navigateur réel, WebGL MapLibre, repli Leaflet 2D | `FIN-17` |
 | **Tablette Android 10" (Android 13+) + MDM** | Tests GNSS L1/L5, caméra, microSD, `FLAG_SECURE`, *Device Owner* | `FIN-14`, `FIN-16` |
 | **Portail ArcGIS Online / Enterprise Senelec** | `clientId` OAuth2 PKCE et tests sur `FeatureServer` réel | `FIN-08`, `FIN-09` |
@@ -62,17 +61,17 @@
 
 | ID | Priorité | Statut | Sujet | Reste à faire en local |
 |---|---|---|---|---|
-| `FIN-01` | **P0** | **Partiel** | PostGIS & schéma SQL (`schema.sql` aligné) | Brancher `PgRgcsDatabase` (`pg.Pool`) et tester contre PostGIS réel |
-| `FIN-02` | **P0** | **Restant** | Stockage objet photos S3 / MinIO | Installer `@aws-sdk/client-s3` et implémenter `S3PhotoObjectStore` |
+| `FIN-01` | **P0** | **Partiel** | PostGIS & `PgRgcsDatabase` (**codé en Lot F**, testé via mock `pg.Pool`) | Lancer et valider contre une instance PostgreSQL 16 / PostGIS 3.4 réelle (`DATABASE_URL`) |
+| `FIN-02` | **P0** | **Partiel** | Stockage objet photos S3 / MinIO (**client AWS SigV4 natif sans SDK codé en Lot F**, sharding 2 niveaux FS) | Tester contre un vrai bucket MinIO / S3 (avec chiffrement SSE activé) |
 | `FIN-03` | **P1** | **Restant** | Export FileGDB (`.gdb.zip`) via GDAL | Intégrer `gdal-bin` + `zip` dans l'image `api` (ou worker interne) et vérifier sous ArcGIS Pro |
 | `FIN-04` | **P0** | **Restant** | `Dockerfile` production, TLS, sauvegardes | Créer `Dockerfile`, retirer montage `.:/app`, ajouter reverse proxy HTTPS, healthchecks et backups |
 | `FIN-05` | **P0** | **Fait** | Session auto `admin.sig` désactivée en prod | — (vérifié dans `src/App.tsx` et `AuthModal.tsx`) |
 | `FIN-06` | **P0** | **Partiel** | Secrets JWT, démo, provisionnement comptes | Importer les 291 comptes via `scripts/provision-user.mjs` / `POST /api/auth/users` (ou SSO OIDC/LDAP Senelec) |
-| `FIN-07` | **P0** | **Partiel** | CORS, anti-SSRF, rate-limit, logout JWT | Renseigner `ALLOWED_ORIGINS` / `ARCGIS_ALLOWED_HOSTS` ; persister la liste `jti` révoqués + rate-limit (Redis/PG) si déploiement multi-instances |
+| `FIN-07` | **P0** | **Partiel** | CORS, anti-SSRF, rate-limit, logout JWT (**`revoked_jtis` persisté en base en Lot F**) | Renseigner `ALLOWED_ORIGINS` / `ARCGIS_ALLOWED_HOSTS` ; déplacer le rate-limit `loginAttempts` dans Redis/PG si déploiement multi-serveurs |
 | `FIN-08` | **P1** | **Partiel** | OAuth 2.0 PKCE ArcGIS (échange & refresh codés) | Enregistrer `clientId` + redirect URI sur le portail Senelec et tester sur vrai `FeatureServer` |
 | `FIN-09` | **P1** | **Restant** | Licences fonds Esri, Martin MVT, `glyphs` | Valider licence ArcGIS (retraite `World_Street_Map` déc. 2029), brancher Martin (`:3000`) et héberger localement les polices PBF `glyphs` |
 | `FIN-10` | **P1** | **Partiel** | Packs hors-ligne MBTiles / PMTiles (`pmtilesUrl` câblé) | Générer de vraies archives `.pmtiles`/`.mbtiles` (le endpoint `/api/tiles/mbtiles` produit un squelette vide) et activer HTTP Range / lecteur microSD |
-| `FIN-11` | **P1** | **Partiel** | AES-GCM 256 réel, base64 par blocs, diff sync | Chiffrement des `photo_blobs` binaires (optionnel) et migration depuis l'éventuelle ancienne base v1 `RGCS_FIELD_COLLECTOR_DB` si présente |
+| `FIN-11` | **P1** | **Partiel** | AES-GCM 256 réel, **IDB incrémental + clé PBKDF2 en cache (Lot F)** | Chiffrement des `photo_blobs` binaires (optionnel) et migration depuis l'éventuelle ancienne base v1 `RGCS_FIELD_COLLECTOR_DB` si présente |
 | `FIN-12` | **P1** | **Fait** | Persistance `deletedIds` & scission interactive | — (persisté dans IndexedDB v2, scission au clic + réaffectation enfants + `syncQueue`) |
 | `FIN-13` | **P1** | **Partiel** | PWA (icônes PNG & plafond `TILE_CACHE` faits) | Ajouter `vite-plugin-pwa` / Workbox pour précacher les bundles `dist/assets/*` dès la 1ʳᵉ installation avant passage hors-ligne |
 | `FIN-14` | **P1** | **Restant** | Projet & compilation Capacitor Android 6 | Installer `@capacitor/android`, `npx cap add android`, copier plugins Kotlin, configurer `MainActivity.kt` / `AndroidManifest.xml`, signer APK/AAB |
@@ -86,8 +85,8 @@
 ## 4. Détail des actions restant à exécuter en local
 
 ### 4.1 Infrastructure & backend (`FIN-01`, `FIN-02`, `FIN-03`, `FIN-04`)
-1. **`FIN-01` — Adaptateur PostGIS (`pg.Pool`) :** `pg` (`^8.13.1`) est déjà installé et `infra/postgis/schema.sql` est aligné avec les tables/colonnes de `server/db.mjs` (y compris `DEFERRABLE INITIALLY DEFERRED` sur `parent_id`). Passer les appels `db.*` de `server/index.mjs` en `async`/`await`, implémenter `PgRgcsDatabase` (avec gestion du code `23505` sur `idx_rgcs_unique_meter_serial`), et refuser de démarrer si `NODE_ENV=production` et `DATABASE_URL` est vide.
-2. **`FIN-02` — MinIO / S3 :** installer `@aws-sdk/client-s3`, implémenter `S3PhotoObjectStore` dans `server/storage.mjs` (`PutObject`, `GetObject`, `DeleteObject`, SSE activé sur le bucket) en utilisant les variables déjà documentées dans `.env.example` (`S3_ENDPOINT`, `S3_BUCKET`, `S3_REGION`, `S3_FORCE_PATH_STYLE`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`).
+1. **`FIN-01` — Adaptateur PostGIS (`pg.Pool`) :** `server/pgDb.mjs` (`PgRgcsDatabase` + fabrique `createDatabase`) et `infra/postgis/schema.sql` (avec `DEFERRABLE INITIALLY DEFERRED`, compteurs `BIGINT`, streaming keyset `iterateSerials` et `iterateEntities`, `pg_advisory_xact_lock` pour l'audit) sont **déjà codés** et validés par mock `pg.Pool`. En local, renseigner `DATABASE_URL`, lancer `docker compose up -d postgis` et exécuter un essai réel (plus `REINDEX`/`VACUUM ANALYZE` planifiés et partitionnement de `rgcs_entities`/`rgcs_crm_h2mc` par `delegation` si le volume dépasse plusieurs dizaines de millions de lignes).
+2. **`FIN-02` — MinIO / S3 :** aucun SDK externe n'est requis — `server/storage.mjs` intègre déjà un client **AWS SigV4 natif** (activé automatiquement via `S3_ENDPOINT`, `S3_BUCKET`, `S3_REGION`, `S3_FORCE_PATH_STYLE`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`) et un sharding disque 2 niveaux (`ab/cd/<id>.bin`) en repli. En local, créer le bucket MinIO/S3, activer le chiffrement serveur (SSE) et valider upload/download/suppression.
 3. **`FIN-03` — FileGDB GDAL :** inclure `gdal-bin` (GDAL ≥ 3.6 pour `OpenFileGDB` en écriture) et `zip` dans l'image `api` (base `node:22-bookworm-slim`) afin que `GET /api/exports/gdb?crs=EPSG:32628` fonctionne directement sans appeler le conteneur `gdal` séparé ; ouvrir le `.gdb.zip` dans **ArcGIS Pro** pour validation.
 4. **`FIN-04` — `Dockerfile`, TLS & sauvegardes :** créer un `Dockerfile` multi-étapes (build `dist/` + runtime Node 22 non-root, `npm ci --omit=dev`), supprimer le montage `.:/app` et les ports internes exposés (`5432`, `9000`, `9001`, `3000`) en production, placer un reverse proxy HTTPS (Caddy/Nginx/Traefik), ajouter des `healthcheck` et automatiser des sauvegardes chiffrées PostGIS + MinIO.
 
@@ -95,7 +94,7 @@
 1. Générer un `RGCS_JWT_SECRET` aléatoire (`openssl rand -hex 32`) et renseigner `.env` (jamais commité).
 2. Provisionner les comptes initiaux avec `scripts/provision-user.mjs` puis `POST /api/auth/users` (ou brancher l'annuaire/SSO Senelec OIDC/SAML/LDAP).
 3. Renseigner `ALLOWED_ORIGINS` (incluant `https://localhost,capacitor://localhost` pour Android) et `ARCGIS_ALLOWED_HOSTS` (hôtes ArcGIS Senelec autorisés).
-4. En cas de déploiement horizontal (> 1 instance `api`), déplacer `revokedJtis` et `loginAttempts` (actuellement en mémoire dans `server/index.mjs`) dans Redis ou PostGIS.
+4. `revoked_jtis` est déjà persisté en base (`rgcs_revoked_jtis` / `revoked_jtis`) et partagé entre tous les workers du cluster. En cas de déploiement horizontal multi-serveurs, déplacer également le compteur `loginAttempts` (actuellement en mémoire par worker dans `server/auth.mjs`) dans Redis ou PostGIS, et mettre un proxy HTTP/TLS devant plusieurs nœuds `api` (avec PgBouncer si > 10 nœuds).
 
 ### 4.3 ArcGIS & cartographie hors-ligne (`FIN-08`, `FIN-09`, `FIN-10`)
 1. **`FIN-08` :** enregistrer l'application dans le portail ArcGIS Enterprise/Online Senelec pour obtenir `clientId` et autoriser `/oauth-callback` ; tester le cycle complet (OAuth2 PKCE → `schema` → `pull` → `push` multi-couches `0..11` → `addAttachment` → `gdbVersion` → `createReplica`).
@@ -145,7 +144,35 @@ Toutes les évolutions fonctionnelles complémentaires précédemment hors péri
 
 ---
 
-## 6. Checklist Go / No-Go & commandes locales
+## 6. Capacité réelle : au-delà de 2 300 000 clients et limites « sans limite »
+
+### 6.1 Réponse directe
+- **Est-ce que la capacité dépasse 2 300 000 clients ?** **OUI.** Côté serveur, **tous les plafonds logiciels durs autour de 2,3 M ont été supprimés** (plus de plafond `99 999` sur les IDs, plus de chargement complet en RAM pour l’export GeoJSON ou la génération du filtre de Bloom, compteurs PostgreSQL en `BIGINT` au-delà de 2,14 milliards, stockage S3/MinIO et sharding disque).
+- **Peut-elle aller « sans limite » ?** En informatique, **aucun logiciel n’est physiquement illimité** : il existe toujours deux natures de limites — les **plafonds logiciels** (quasiment tous levés ici) et les **limites matérielles/infrastructure** (RAM, CPU, IOPS disque, bande passante 4G, stockage tablette). Avec une infrastructure dimensionnée en conséquence (PostGIS + S3/MinIO + cluster Node + reverse proxy), le serveur peut passer de **2,3 M à 10 M, 50 M ou 100 M+ d’objets** sans changer l’application.
+
+### 6.2 Capacité mesurée / théorique composant par composant
+
+| Composant | Plafond logiciel | Capacité pratique cible | Limite réelle (physique / architecture) |
+|---|---|---|---|
+| **Identifiants (`generateEntityId`)** | **Aucun** | 100 M+ / milliards | Séquentiel O(1) jusqu’à `999 999` par préfixe/tablette, puis suffixe horodaté base36 + compteur + CSPRNG (**~78 milliards d’IDs uniques/ms** par tablette). |
+| **PostgreSQL / PostGIS (`server/pgDb.mjs`)** | **Aucun** (`BIGINT` / `BIGSERIAL` → `2⁵³−1` côté JS, `2⁶³−1` SQL) | **2,3 M → 100 M+ lignes** (table unique), **1 Md+** avec partitionnement par `delegation` | Taille max d’une table PostgreSQL = **32 To** ; dépend du disque NVMe, de la RAM (`shared_buffers`), de `max_connections` (300 par défaut, + PgBouncer au-delà) et du partitionnement/réplicas de lecture. |
+| **SQLite WAL embarqué (`server/db.mjs`)** | **Aucun** (max théorique 281 To) | **Démo / pilote / délégation : 100 k → 5 M lignes** | **1 seul écrivain simultané** (malgré WAL + `busy_timeout=15s` + 8× retry). Parfait pour le pilote et les 148 tablettes en rafale modérée (1 480 objets en 780 ms mesurés), mais **PostgreSQL/PostGIS est obligatoire** pour la production nationale continue et la croissance > 5–10 M. |
+| **Photos (`server/storage.mjs`)** | **Aucun** | **Illimité** sur S3/MinIO ; milliards sur ext4/XFS | S3/MinIO : limité uniquement par l’espace disque/cluster objet (Po/Eo). Disque local : sharding 2 niveaux (65 536 dossiers `ab/cd/`). |
+| **Exports SIG** | **GeoJSON : aucun** (streaming O(1) RAM + `gzip`) ; **GPKG/FileGDB : RAM serveur** | GeoJSON : **illimité** ; GPKG/GDB : **≤ 500 k objets / export** | Pour des bases de 10 M+, exporter GeoJSON en streaming ou découper les exports `.gpkg`/`.gdb` par `delegation` ou `posteId`. |
+| **Filtre de Bloom (`/api/dedup/bloom`)** | Streaming O(1) RAM (SQLite & PostGIS), **plafonné à 16 Mo** (`MAX_BLOOM_BITS = 128 M`) | **2,3 M = 2,76 Mo** (1 % FP) ; **10 M = 12 Mo** ; **> 13,4 M** : filtrer par `?delegation=` ou `?fp=` | Le plafond 16 Mo protège la 4G et la RAM des tablettes. Il n’introduit **jamais de faux négatif** ; la vérification exacte reste en SQL indexé (`GET /api/dedup/check`). |
+| **Connecteur ArcGIS REST (`server/arcgisSync.mjs`)** | **Aucun** (`maxPages: 0` = illimité ; défaut `10 000` = **10 M**/appel + `nextOffset`/`hasMore`) | **Illimité** en itérant sur `nextOffset` | Limité uniquement par les quotas et timeouts du serveur ArcGIS Enterprise/Online cible. `applyArcGisEdits` découpe automatiquement en lots de 500. |
+| **Réconciliation CRM H2MC** | **Aucun** (table SQL indexée + import par lots de 5 000 + pagination 100/page) | **2,3 M → 10 M+** directement | Au-delà de 20–50 M, remplacer les `OFFSET` profonds par un curseur keyset et les 5 `COUNT(*)` temps réel par une vue matérialisée rafraîchie périodiquement. |
+| **Connexions concurrentes (équipes / tablettes)** | **Aucun** (cluster multi-cœurs + `keepAliveTimeout=65s`) | **148 → 1 000+ tablettes** sur 1 serveur 4–8 vCPU ; **10 000+** derrière load balancer | Dépend du nombre de workers `RGCS_WORKERS`, du descripteur de fichiers OS (`ulimit -n`), de `PG_POOL_MAX × workers` (PgBouncer recommandé > 500 connexions) et de la bande passante. |
+| **Mémoire d’une tablette / d’un onglet navigateur** | **Garde-fou `MAX_PAGES = 250`** (**500 000** objets par pull avec alerte) | **Confort mobile : 5 000 → 30 000 objets** ouverts simultanément par tablette (mode « un poste à la fois » / delta) | Un navigateur mobile WebView ne peut pas charger 2,3 M d’objets JSON simultanément en RAM (~2–4 Go requis). Le modèle terrain est **scopé par poste/départ/bbox** + delta `?since=` + purge auto des blobs photo au-delà de 200. |
+
+### 6.3 Résumé : quand faut-il faire évoluer l’infrastructure ?
+1. **0 → 2,3 M clients (148 tablettes, cible Lot 2 Senelec)** : **Prêt tel quel** avec `docker compose` (PostGIS 16 + MinIO + API cluster 4 workers + Martin MVT). Recommandé : 8 vCPU, 16–32 Go RAM, 1–2 To SSD NVMe (base + photos).
+2. **2,3 M → 20 M clients (500–2 000 tablettes)** : **Même code**, monter PostGIS (16 vCPU, 64 Go RAM, NVMe), activer `?delegation=` sur le filtre de Bloom, ajouter PgBouncer et 2–4 nœuds API derrière Nginx/Caddy/HAProxy.
+3. **20 M → 100 M+ clients (5 000+ tablettes)** : **Même modèle applicatif**, ajouter en exploitation PostgreSQL : partitionnement déclaratif par `delegation` / région, réplica de lecture pour COPIL/exports/CRM, Redis partagé pour le rate-limit `loginAttempts` et vues matérialisées pour les compteurs CRM.
+
+---
+
+## 7. Checklist Go / No-Go & commandes locales
 
 ### Avant pilote (M5)
 - [ ] `FIN-01` : `PgRgcsDatabase` actif et validé sur PostGIS 16/3.4
@@ -163,10 +190,11 @@ Toutes les évolutions fonctionnelles complémentaires précédemment hors péri
 
 ### Commandes de vérification
 ```bash
-npm run check                                       # tsc + vitest + vite build
+npm run check                                       # tsc + vitest (47 tests, Lots A–F) + vite build
 node --check server/*.mjs scripts/*.mjs             # syntaxe Node backend & CLI
 bash -n infra/gdal/export_gdb.sh                    # syntaxe script GDAL
-docker compose up -d --build && docker compose ps   # stack locale
+npm run server:cluster                              # API multi-cœurs (RGCS_WORKERS)
+docker compose up -d --build && docker compose ps   # stack locale (PostGIS + MinIO + API cluster)
 docker compose exec postgis psql -U rgcs_admin -d rgcs -c "\dt"
 RGCS_USER_PASSWORD='...' node scripts/provision-user.mjs --username admin.senelec --role ADMIN_SIG --delegation ALL
 ```

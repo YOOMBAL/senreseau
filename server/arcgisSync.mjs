@@ -70,7 +70,8 @@ export async function queryArcGisLayerAll({
   let offset = Math.max(0, Number(startOffset) || 0);
   let pages = 0;
   let hasMore = false;
-  const cap = Math.max(1, Number(maxPages) || 10000);
+  const rawCap = Number(maxPages);
+  const cap = rawCap === 0 || !Number.isFinite(rawCap) ? Number.POSITIVE_INFINITY : Math.max(1, rawCap);
   while (pages < cap) {
     pages += 1;
     const qs = new URLSearchParams({

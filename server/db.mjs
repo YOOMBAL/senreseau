@@ -596,7 +596,10 @@ export class RgcsDatabase {
     return this.db.prepare(`${cte} SELECT COUNT(*) as c FROM entities e ${where}`).get(...args).c;
   }
 
-  countSerials() {
+  countSerials(delegation = 'ALL') {
+    if (delegation && delegation !== 'ALL') {
+      return this.db.prepare('SELECT COUNT(*) as c FROM serial_index WHERE delegation = ?').get(delegation).c;
+    }
     return this.db.prepare('SELECT COUNT(*) as c FROM serial_index').get().c;
   }
 
@@ -785,8 +788,11 @@ export class RgcsDatabase {
     return this.db.prepare('SELECT serial FROM serial_index').all().map((r) => r.serial);
   }
 
-  *iterateSerials() {
-    for (const r of this.db.prepare('SELECT serial FROM serial_index').iterate()) {
+  *iterateSerials(delegation = 'ALL') {
+    const stmt = delegation && delegation !== 'ALL'
+      ? this.db.prepare('SELECT serial FROM serial_index WHERE delegation = ?').iterate(delegation)
+      : this.db.prepare('SELECT serial FROM serial_index').iterate();
+    for (const r of stmt) {
       yield r.serial;
     }
   }

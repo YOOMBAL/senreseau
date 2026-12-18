@@ -454,7 +454,8 @@ export default function App() {
       let cursor: string | undefined;
       let pageNum = 0;
       const PAGE_LIMIT = 2000;
-      const MAX_PAGES = 250; // jusqu'à 500 000 objets si un admin tire toute sa délégation
+      const MAX_PAGES = 250; // garde-fou mémoire navigateur (500 000 objets par pull ; la base serveur est sans plafond)
+      let truncatedByCap = false;
 
       while (pageNum < MAX_PAGES) {
         pageNum += 1;
@@ -481,6 +482,10 @@ export default function App() {
           setSyncProgress(`Pull ${allRemoteEntities.length.toLocaleString('fr-FR')} / ${total.toLocaleString('fr-FR')}…`);
         }
         if (!page.meta?.hasMore || !page.meta?.nextCursor) break;
+        if (pageNum >= MAX_PAGES) {
+          truncatedByCap = true;
+          break;
+        }
         cursor = page.meta.nextCursor;
         await new Promise((r) => window.setTimeout(r, 0));
       }
@@ -528,7 +533,8 @@ export default function App() {
         };
       });
       const modeLabel = targetPosteId ? `poste ${targetPosteId}` : isDelta ? 'delta' : 'complet';
-      showToast(`Pull ${modeLabel} OK : ${allRemoteEntities.length.toLocaleString('fr-FR')} objet(s), ${allRemotePhotos.length} photo(s) (${pageNum} page${pageNum > 1 ? 's' : ''}).`, 'success');
+      const capNote = truncatedByCap ? ' · Plafond mémoire navigateur atteint (filtrez par poste actif pour charger le reste).' : '';
+      showToast(`Pull ${modeLabel} OK : ${allRemoteEntities.length.toLocaleString('fr-FR')} objet(s), ${allRemotePhotos.length} photo(s) (${pageNum} page${pageNum > 1 ? 's' : ''})${capNote}`, truncatedByCap ? 'info' : 'success');
     } catch (e) {
       if (!silentIfEmpty) showToast(`Erreur pull serveur : ${(e as Error).message}`, 'error');
     } finally {

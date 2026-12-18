@@ -234,7 +234,13 @@ describe('Lot F — Montée en charge nationale (2,3M+ clients, 9 789 postes, 34
     const mockPool = {
       async query(sql: string, params: unknown[] = []) {
         executedSql.push({ sql, params });
-        if (sql.includes('SELECT COUNT(*)::int AS c')) return { rows: [{ c: 2300000 }] };
+        if (sql.includes('COUNT(*)') && sql.includes('AS c')) return { rows: [{ c: sql.includes('rgcs_users') ? '0' : '2500000000' }] };
+        if (sql.includes('FROM rgcs_serial_index WHERE serial >')) {
+          const last = String(params[0] || '');
+          if (!last) return { rows: Array.from({ length: 100 }, (_, i) => ({ serial: `S-${String(i).padStart(3, '0')}` })) };
+          if (last === 'S-099') return { rows: [{ serial: 'S-100' }] };
+          return { rows: [] };
+        }
         if (sql.includes('FROM rgcs_entities') && sql.includes('ST_Intersects')) return { rows: [] };
         return { rows: [] };
       },
@@ -245,7 +251,14 @@ describe('Lot F — Montée en charge nationale (2,3M+ clients, 9 789 postes, 34
     expect(pgDb.isAsync).toBe(true);
     await pgDb.init();
     expect(executedSql.some((q) => q.sql.includes('CREATE TABLE IF NOT EXISTS rgcs_entities'))).toBe(true);
-    expect(await pgDb.countEntities()).toBe(2300000);
+    // Vérifie COUNT(*)::bigint au-delà de INT32 (2,14 milliards)
+    expect(await pgDb.countEntities()).toBe(2500000000);
+    // Vérifie le streaming keyset iterateSerials (O(1) RAM sur 2 pages) + buildSerializedBloomFilterAsync
+    // @ts-expect-error module JS ESM sans fichier .d.ts
+    const { buildSerializedBloomFilterAsync } = await import('../server/dedup.mjs');
+    const streamedBloom = await buildSerializedBloomFilterAsync(pgDb.iterateSerials('ALL', 100), 0.01, 101);
+    expect(streamedBloom.itemCount).toBe(101);
+    expect(streamedBloom.capped).toBe(false);
     await pgDb.listEntitiesPaged({ bbox: '-17.5,14.6,-17.3,14.8', limit: 50, skipCount: true });
     expect(executedSql.some((q) => q.sql.includes('ST_Intersects'))).toBe(true);
     await pgDb.appendAudit({ actor: 'admin', role: 'ADMIN_SIG', action: 'TEST', targetType: 'SYS', targetId: '1', summary: 'ok' });
@@ -337,6 +350,10 @@ describe('Lot F — Montée en charge nationale (2,3M+ clients, 9 789 postes, 34
       expect(etag).toBeTruthy();
       const b2 = await fetch(`${base}/api/dedup/bloom`, { headers: { Authorization: `Bearer ${token}`, 'If-None-Match': etag! } });
       expect(b2.status).toBe(304);
+      const bDkr = await (await fetch(`${base}/api/dedup/bloom?delegation=Dakar`, { headers: { Authorization: `Bearer ${token}` } })).json() as { itemCount: number };
+      const bDrco = await (await fetch(`${base}/api/dedup/bloom?delegation=DRCO`, { headers: { Authorization: `Bearer ${token}` } })).json() as { itemCount: number };
+      expect(bDkr.itemCount).toBe(40);
+      expect(bDrco.itemCount).toBe(0);
 
       // GeoJSON streaming gzip
       const gjRaw = await httpGetRaw(`${base}/api/exports/geojson?posteId=PST-F1`, { Authorization: `Bearer ${token}`, 'Accept-Encoding': 'gzip' });
@@ -466,6 +483,11 @@ describe('Lot F — Montée en charge nationale (2,3M+ clients, 9 789 postes, 34
       expect(qRes.features.length).toBe(10);
       expect(qRes.hasMore).toBe(true);
       expect(qRes.nextOffset).toBe(10);
+
+      // maxPages: 0 → pagination sans plafond
+      const qAll = await queryArcGisLayerAll({ featureServerUrl: base, layerId: 0, pageSize: 5, maxPages: 0 });
+      expect(qAll.features.length).toBe(12);
+      expect(qAll.hasMore).toBe(false);
     } finally {
       await new Promise<void>((r) => srv.close(() => r()));
     }
