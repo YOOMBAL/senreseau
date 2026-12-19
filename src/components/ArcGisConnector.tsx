@@ -830,8 +830,16 @@ export function ArcGisConnector({
                           <button
                             type="button"
                             onClick={async () => {
-                              await apiClient.revokeUser(session.token!, u.username, !u.revoked);
-                              setUsers((prev) => prev.map((x) => (x.username === u.username ? { ...x, revoked: !x.revoked } : x)));
+                              const nextRevoked = !u.revoked;
+                              const verb = nextRevoked ? 'révoquer' : 'réactiver';
+                              if (!window.confirm(`Confirmer : ${verb} le compte « ${u.username} » ? ${nextRevoked ? 'La prochaine connexion sera refusée.' : 'L’utilisateur pourra de nouveau se connecter.'}`)) return;
+                              try {
+                                await apiClient.revokeUser(session.token!, u.username, nextRevoked);
+                                setUsers((prev) => prev.map((x) => (x.username === u.username ? { ...x, revoked: nextRevoked } : x)));
+                                onToast(`Compte ${u.username} ${nextRevoked ? 'révoqué' : 'réactivé'}.`, 'success');
+                              } catch (e) {
+                                onToast((e as Error).message || 'Échec de la modification du compte.', 'error');
+                              }
                             }}
                             className={`px-2 py-0.5 rounded font-bold text-[10px] ${u.revoked ? 'bg-emerald-600 text-white' : 'bg-red-600 text-white'}`}
                           >
