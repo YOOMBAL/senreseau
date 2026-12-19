@@ -1,0 +1,190 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+  }
+
+  button,
+  input,
+  select,
+  textarea {
+    font-family: inherit;
+  }
+}
+
+/* Custom subtle scrollbars for 10" tablet & desktop */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
+
+/* Leaflet overrides so overlays stay under app modals */
+.leaflet-container {
+  font-family: Inter, 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif;
+  background: #e2e8f0;
+  z-index: 1;
+}
+
+.leaflet-pane {
+  z-index: 2;
+}
+
+.leaflet-top,
+.leaflet-bottom {
+  z-index: 10;
+}
+
+.leaflet-popup-content-wrapper {
+  border-radius: 0.75rem;
+  box-shadow: 0 10px 25px -5px rgba(15, 23, 42, 0.25);
+  border: 1px solid #cbd5e1;
+  padding: 0;
+}
+
+.leaflet-popup-content {
+  margin: 0;
+  min-width: 220px;
+}
+
+.rgcs-div-icon {
+  background: transparent;
+  border: none;
+}
+
+.rgcs-capture-cursor .leaflet-grab,
+.rgcs-capture-cursor .leaflet-interactive {
+  cursor: crosshair !important;
+}
+
+@keyframes rgcs-pulse-ring {
+  0% {
+    transform: scale(0.92);
+    opacity: 0.9;
+  }
+  70% {
+    transform: scale(1.45);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.45);
+    opacity: 0;
+  }
+}
+
+.rgcs-anomaly-pulse {
+  animation: rgcs-pulse-ring 1.8s cubic-bezier(0.215, 0.61, 0.355, 1) infinite;
+}
+
+/* Mode Plein Soleil — ultra-high contrast for bright outdoor Android tablet readability */
+.sunlight-mode {
+  background-color: #ffffff !important;
+  color: #000000 !important;
+}
+
+.sunlight-mode .sl-surface {
+  background-color: #ffffff !important;
+  color: #000000 !important;
+  border-color: #000000 !important;
+  border-width: 2px !important;
+}
+
+.sunlight-mode .sl-card {
+  background-color: #ffffff !important;
+  color: #000000 !important;
+  border-color: #000000 !important;
+  border-width: 2px !important;
+  box-shadow: 0 2px 0 #000000 !important;
+}
+
+.sunlight-mode .sl-muted {
+  background-color: #f8fafc !important;
+  color: #000000 !important;
+  border-color: #000000 !important;
+}
+
+.sunlight-mode .sl-header {
+  background-color: #000000 !important;
+  color: #ffffff !important;
+  border-bottom: 3px solid #ffea00 !important;
+}
+
+.sunlight-mode .sl-status {
+  background-color: #ffea00 !important;
+  color: #000000 !important;
+  border-bottom: 3px solid #000000 !important;
+  font-weight: 700 !important;
+}
+
+.sunlight-mode .text-slate-400,
+.sunlight-mode .text-slate-500,
+.sunlight-mode .text-slate-600 {
+  color: #0f172a !important;
+  font-weight: 600;
+}
+
+.sunlight-mode .bg-slate-50,
+.sunlight-mode .bg-slate-100 {
+  background-color: #ffffff !important;
+}
+
+.sunlight-mode .border-slate-200,
+.sunlight-mode .border-slate-300 {
+  border-color: #000000 !important;
+}
+
+.sunlight-mode input,
+.sunlight-mode select,
+.sunlight-mode textarea {
+  background-color: #ffffff !important;
+  color: #000000 !important;
+  border: 2px solid #000000 !important;
+  font-weight: 600 !important;
+}
+
+.sunlight-mode .sl-primary-btn {
+  background-color: #0033cc !important;
+  color: #ffffff !important;
+  border: 2px solid #000000 !important;
+  font-weight: 800 !important;
+}
+
+.sunlight-mode .sl-active-tab {
+  background-color: #ffea00 !important;
+  color: #000000 !important;
+  border: 2px solid #ffffff !important;
+  font-weight: 800 !important;
+}
+
+.sunlight-mode .leaflet-container,
+.sunlight-mode .maplibregl-map {
+  background: #ffffff;
+}
+
+.maplibregl-map {
+  font-family: Inter, 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif;
+  z-index: 1;
+}
+
+.rgcs-capture-cursor .maplibregl-canvas {
+  cursor: crosshair !important;
+}

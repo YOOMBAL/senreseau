@@ -1,0 +1,26 @@
+{
+  "name": "RGCS Field Collector — Senelec",
+  "short_name": "RGCS SIG",
+  "description": "Collecte terrain hors-ligne du réseau BT Senelec (compatible ArcGIS & OGC)",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "landscape",
+  "background_color": "#0f172a",
+  "theme_color": "#0f172a",
+  "lang": "fr",
+  "categories": ["utilities", "navigation", "productivity"],
+  "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

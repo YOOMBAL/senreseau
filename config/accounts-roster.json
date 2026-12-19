@@ -1,0 +1,413 @@
+{
+  "schemaVersion": "1.0.0",
+  "description": "Référentiel déclaratif, explicite et extensible des comptes nominatifs RGCS Lot 2 (conforme §7.2 de l'Offre Technique). AUCUN mot de passe n'est stocké dans ce fichier : les secrets initiaux (16 car. CSPRNG) sont générés par scripts/provision-roster.mjs dans server/data/initial-credentials.csv (chmod 600, ignoré par Git).",
+  "conventions": {
+    "AGENT_POSTE": "pst.<del>.<eq3>.<a|b> (ex: pst.dkr.001.a) — Équipe EQ-PST-<DEL>-<eq3>",
+    "AGENT_DEPART": "dep.<del>.<eq3>.<a|b> (ex: dep.dkr.001.a) — Équipe EQ-DEP-<DEL>-<eq3>",
+    "SUPERVISEUR_N1_REGIONAL": "sup.<del>.<nn2> (ex: sup.dkr.01) — 1 délégation stricte",
+    "SUPERVISEUR_N1_NATIONAL": "coord.nat.<nn2> (ex: coord.nat.01) — périmètre ALL",
+    "ADMIN_SIG": "admin.sig.<nn2> (ex: admin.sig.01) — périmètre ALL (3 max recommandés)",
+    "CONTROLEUR_SENELEC": "ctrl.senelec.<nat|del>.<nn2> — N2/N3 Senelec",
+    "LECTEUR_COPIL": "copil.<org>.<nn2> — lecture seule stricte (Direction / COPIL)"
+  },
+  "delegationAliases": {
+    "Dakar": { "slug": "dkr", "code": "DKR", "label": "Dakar" },
+    "DRCO": { "slug": "drco", "code": "DRCO", "label": "DRCO (Centre-Ouest)" },
+    "DRCE": { "slug": "drce", "code": "DRCE", "label": "DRCE (Centre-Est)" },
+    "DRN": { "slug": "drn", "code": "DRN", "label": "DRN (Nord)" },
+    "DRS": { "slug": "drs", "code": "DRS", "label": "DRS (Sud)" }
+  },
+  "sdsByDelegation": {
+    "Dakar": ["Dakar Centre", "Dakar Nord", "Dakar Ouest", "Pikine", "Guédiawaye", "Rufisque"],
+    "DRCO": ["Thiès", "Mbour", "Diourbel", "Tivaouane"],
+    "DRCE": ["Kaolack", "Fatick", "Kaffrine", "Tambacounda"],
+    "DRN": ["Saint-Louis", "Louga", "Matam", "Richard-Toll"],
+    "DRS": ["Ziguinchor", "Kolda", "Sédhiou", "Bignona"]
+  },
+  "namedAccounts": [
+    {
+      "username": "admin.sig.01",
+      "fullName": "Admin SIG 01 — Chef de Projet SIG / DSI",
+      "role": "ADMIN_SIG",
+      "delegation": "ALL",
+      "sd": null,
+      "equipeCode": "SIG-NAT-01",
+      "organization": "PROQUELEC",
+      "jobTitle": "Chef de Projet SIG / DSI",
+      "wave": "M5-M9-BASE",
+      "revoked": false,
+      "extraPermissions": [],
+      "deniedPermissions": []
+    },
+    {
+      "username": "admin.sig.02",
+      "fullName": "Admin SIG 02 — Ingénieur SIG & PostGIS",
+      "role": "ADMIN_SIG",
+      "delegation": "ALL",
+      "sd": null,
+      "equipeCode": "SIG-NAT-02",
+      "organization": "PROQUELEC",
+      "jobTitle": "Ingénieur SIG & PostGIS",
+      "wave": "M5-M9-BASE",
+      "revoked": false,
+      "extraPermissions": [],
+      "deniedPermissions": []
+    },
+    {
+      "username": "admin.sig.03",
+      "fullName": "Admin SIG 03 — Référent Sécurité & MDM",
+      "role": "ADMIN_SIG",
+      "delegation": "ALL",
+      "sd": null,
+      "equipeCode": "DSI-MDM-01",
+      "organization": "DSI",
+      "jobTitle": "Référent Sécurité & MDM",
+      "wave": "M5-M9-BASE",
+      "revoked": false,
+      "extraPermissions": [],
+      "deniedPermissions": []
+    },
+    {
+      "username": "coord.nat.01",
+      "fullName": "Coordination Nationale 01 — Directeur de Mission",
+      "role": "SUPERVISEUR_N1",
+      "delegation": "ALL",
+      "sd": null,
+      "equipeCode": "COORD-NAT-01",
+      "organization": "PROQUELEC",
+      "jobTitle": "Directeur de Mission Lot 2",
+      "wave": "M5-M9-BASE",
+      "revoked": false,
+      "extraPermissions": [],
+      "deniedPermissions": []
+    },
+    {
+      "username": "coord.nat.02",
+      "fullName": "Coordination Nationale 02 — Responsable Qualité N1",
+      "role": "SUPERVISEUR_N1",
+      "delegation": "ALL",
+      "sd": null,
+      "equipeCode": "COORD-NAT-02",
+      "organization": "PROQUELEC",
+      "jobTitle": "Responsable Qualité National N1",
+      "wave": "M5-M9-BASE",
+      "revoked": false,
+      "extraPermissions": [],
+      "deniedPermissions": []
+    },
+
+    {
+      "username": "sup.dkr.01",
+      "fullName": "Superviseur N1 Dakar 01 (Dakar Centre / Nord)",
+      "role": "SUPERVISEUR_N1",
+      "delegation": "Dakar",
+      "sd": "Dakar Centre",
+      "equipeCode": "SUP-DKR-01",
+      "organization": "PROQUELEC",
+      "jobTitle": "Superviseur Qualité N1 Régional",
+      "wave": "M5-M9-BASE",
+      "revoked": false
+    },
+    {
+      "username": "sup.dkr.02",
+      "fullName": "Superviseur N1 Dakar 02 (Dakar Ouest)",
+      "role": "SUPERVISEUR_N1",
+      "delegation": "Dakar",
+      "sd": "Dakar Ouest",
+      "equipeCode": "SUP-DKR-02",
+      "organization": "PROQUELEC",
+      "jobTitle": "Superviseur Qualité N1 Régional",
+      "wave": "M5-M9-BASE",
+      "revoked": false
+    },
+    {
+      "username": "sup.dkr.03",
+      "fullName": "Superviseur N1 Dakar 03 (Pikine / Guédiawaye)",
+      "role": "SUPERVISEUR_N1",
+      "delegation": "Dakar",
+      "sd": "Pikine",
+      "equipeCode": "SUP-DKR-03",
+      "organization": "PROQUELEC",
+      "jobTitle": "Superviseur Qualité N1 Régional",
+      "wave": "M5-M9-BASE",
+      "revoked": false
+    },
+    {
+      "username": "sup.dkr.04",
+      "fullName": "Superviseur N1 Dakar 04 (Rufisque)",
+      "role": "SUPERVISEUR_N1",
+      "delegation": "Dakar",
+      "sd": "Rufisque",
+      "equipeCode": "SUP-DKR-04",
+      "organization": "PROQUELEC",
+      "jobTitle": "Superviseur Qualité N1 Régional",
+      "wave": "M5-M9-BASE",
+      "revoked": false
+    },
+    {
+      "username": "sup.drco.01",
+      "fullName": "Superviseur N1 DRCO 01 (Thiès / Tivaouane)",
+      "role": "SUPERVISEUR_N1",
+      "delegation": "DRCO",
+      "sd": "Thiès",
+      "equipeCode": "SUP-DRCO-01",
+      "organization": "PROQUELEC",
+      "jobTitle": "Superviseur Qualité N1 Régional",
+      "wave": "M5-M9-BASE",
+      "revoked": false
+    },
+    {
+      "username": "sup.drco.02",
+      "fullName": "Superviseur N1 DRCO 02 (Mbour / Diourbel)",
+      "role": "SUPERVISEUR_N1",
+      "delegation": "DRCO",
+      "sd": "Mbour",
+      "equipeCode": "SUP-DRCO-02",
+      "organization": "PROQUELEC",
+      "jobTitle": "Superviseur Qualité N1 Régional",
+      "wave": "M5-M9-BASE",
+      "revoked": false
+    },
+    {
+      "username": "sup.drce.01",
+      "fullName": "Superviseur N1 DRCE 01 (Kaolack / Fatick)",
+      "role": "SUPERVISEUR_N1",
+      "delegation": "DRCE",
+      "sd": "Kaolack",
+      "equipeCode": "SUP-DRCE-01",
+      "organization": "PROQUELEC",
+      "jobTitle": "Superviseur Qualité N1 Régional",
+      "wave": "M5-M9-BASE",
+      "revoked": false
+    },
+    {
+      "username": "sup.drce.02",
+      "fullName": "Superviseur N1 DRCE 02 (Kaffrine / Tambacounda)",
+      "role": "SUPERVISEUR_N1",
+      "delegation": "DRCE",
+      "sd": "Kaffrine",
+      "equipeCode": "SUP-DRCE-02",
+      "organization": "PROQUELEC",
+      "jobTitle": "Superviseur Qualité N1 Régional",
+      "wave": "M5-M9-BASE",
+      "revoked": false
+    },
+    {
+      "username": "sup.drn.01",
+      "fullName": "Superviseur N1 DRN 01 (Saint-Louis / Louga / Matam / Richard-Toll)",
+      "role": "SUPERVISEUR_N1",
+      "delegation": "DRN",
+      "sd": "Saint-Louis",
+      "equipeCode": "SUP-DRN-01",
+      "organization": "PROQUELEC",
+      "jobTitle": "Superviseur Qualité N1 Régional",
+      "wave": "M5-M9-BASE",
+      "revoked": false
+    },
+    {
+      "username": "sup.drs.01",
+      "fullName": "Superviseur N1 DRS 01 (Ziguinchor / Kolda / Sédhiou / Bignona)",
+      "role": "SUPERVISEUR_N1",
+      "delegation": "DRS",
+      "sd": "Ziguinchor",
+      "equipeCode": "SUP-DRS-01",
+      "organization": "PROQUELEC",
+      "jobTitle": "Superviseur Qualité N1 Régional",
+      "wave": "M5-M9-BASE",
+      "revoked": false
+    },
+
+    {
+      "username": "ctrl.senelec.nat.01",
+      "fullName": "Contrôleur Senelec National 01 — Chef Contrôle N2/N3",
+      "role": "CONTROLEUR_SENELEC",
+      "delegation": "ALL",
+      "sd": null,
+      "equipeCode": "SENELEC-N3-NAT-01",
+      "organization": "SENELEC",
+      "jobTitle": "Chef Contrôle Qualité N2/N3",
+      "wave": "M5-M9-BASE",
+      "revoked": false
+    },
+    {
+      "username": "ctrl.senelec.nat.02",
+      "fullName": "Contrôleur Senelec National 02 — Référent SIG & Lot 1",
+      "role": "CONTROLEUR_SENELEC",
+      "delegation": "ALL",
+      "sd": null,
+      "equipeCode": "SENELEC-N3-NAT-02",
+      "organization": "SENELEC",
+      "jobTitle": "Référent SIG & Réception Lot 1",
+      "wave": "M5-M9-BASE",
+      "revoked": false
+    },
+    {
+      "username": "ctrl.senelec.dkr.01",
+      "fullName": "Contrôleur Senelec N2/N3 — Dakar",
+      "role": "CONTROLEUR_SENELEC",
+      "delegation": "Dakar",
+      "sd": null,
+      "equipeCode": "SENELEC-N3-DKR-01",
+      "organization": "SENELEC",
+      "jobTitle": "Contrôleur N2/N3 Régional",
+      "wave": "M5-M9-BASE",
+      "revoked": false
+    },
+    {
+      "username": "ctrl.senelec.drco.01",
+      "fullName": "Contrôleur Senelec N2/N3 — DRCO",
+      "role": "CONTROLEUR_SENELEC",
+      "delegation": "DRCO",
+      "sd": null,
+      "equipeCode": "SENELEC-N3-DRCO-01",
+      "organization": "SENELEC",
+      "jobTitle": "Contrôleur N2/N3 Régional",
+      "wave": "M5-M9-BASE",
+      "revoked": false
+    },
+    {
+      "username": "ctrl.senelec.drce.01",
+      "fullName": "Contrôleur Senelec N2/N3 — DRCE",
+      "role": "CONTROLEUR_SENELEC",
+      "delegation": "DRCE",
+      "sd": null,
+      "equipeCode": "SENELEC-N3-DRCE-01",
+      "organization": "SENELEC",
+      "jobTitle": "Contrôleur N2/N3 Régional",
+      "wave": "M5-M9-BASE",
+      "revoked": false
+    },
+    {
+      "username": "ctrl.senelec.drn.01",
+      "fullName": "Contrôleur Senelec N2/N3 — DRN",
+      "role": "CONTROLEUR_SENELEC",
+      "delegation": "DRN",
+      "sd": null,
+      "equipeCode": "SENELEC-N3-DRN-01",
+      "organization": "SENELEC",
+      "jobTitle": "Contrôleur N2/N3 Régional",
+      "wave": "M5-M9-BASE",
+      "revoked": false
+    },
+    {
+      "username": "ctrl.senelec.drs.01",
+      "fullName": "Contrôleur Senelec N2/N3 — DRS",
+      "role": "CONTROLEUR_SENELEC",
+      "delegation": "DRS",
+      "sd": null,
+      "equipeCode": "SENELEC-N3-DRS-01",
+      "organization": "SENELEC",
+      "jobTitle": "Contrôleur N2/N3 Régional",
+      "wave": "M5-M9-BASE",
+      "revoked": false
+    },
+
+    {
+      "username": "copil.senelec.01",
+      "fullName": "COPIL Senelec — Direction Générale (Lecture seule)",
+      "role": "LECTEUR_COPIL",
+      "delegation": "ALL",
+      "sd": null,
+      "equipeCode": "COPIL-SENELEC",
+      "organization": "SENELEC",
+      "jobTitle": "Membre COPIL — Lecture seule",
+      "wave": "M5-M9-BASE",
+      "revoked": false
+    },
+    {
+      "username": "copil.proquelec.01",
+      "fullName": "COPIL PROQUELEC — Direction Projet (Lecture seule)",
+      "role": "LECTEUR_COPIL",
+      "delegation": "ALL",
+      "sd": null,
+      "equipeCode": "COPIL-PROQUELEC",
+      "organization": "PROQUELEC",
+      "jobTitle": "Membre COPIL — Lecture seule",
+      "wave": "M5-M9-BASE",
+      "revoked": false
+    },
+    {
+      "username": "copil.ansd.01",
+      "fullName": "COPIL ANSD — Coordination Lot 1 (Lecture seule)",
+      "role": "LECTEUR_COPIL",
+      "delegation": "ALL",
+      "sd": null,
+      "equipeCode": "COPIL-ANSD",
+      "organization": "ANSD",
+      "jobTitle": "Référent Lot 1 — Lecture seule",
+      "wave": "M5-M9-BASE",
+      "revoked": false
+    },
+    {
+      "username": "copil.partenaire.01",
+      "fullName": "COPIL Partenaire — Suivi-Évaluation (Lecture seule)",
+      "role": "LECTEUR_COPIL",
+      "delegation": "ALL",
+      "sd": null,
+      "equipeCode": "COPIL-PART",
+      "organization": "PARTENAIRE",
+      "jobTitle": "Observateur COPIL — Lecture seule",
+      "wave": "M5-M9-BASE",
+      "revoked": false
+    }
+  ],
+  "teamGenerators": [
+    {
+      "id": "poste-base-m5-m9",
+      "kind": "POSTE",
+      "role": "AGENT_POSTE",
+      "organization": "PROQUELEC",
+      "wave": "M5-M9-BASE",
+      "revoked": false,
+      "members": [
+        { "suffix": "a", "jobTitle": "Chef d'équipe Poste (Qualification HTA/BT)" },
+        { "suffix": "b", "jobTitle": "Opérateur / Monteur Poste (Qualification HTA/BT)" }
+      ],
+      "teamsByDelegation": {
+        "Dakar": { "start": 1, "count": 4 },
+        "DRCO": { "start": 1, "count": 5 },
+        "DRCE": { "start": 1, "count": 5 },
+        "DRN": { "start": 1, "count": 2 },
+        "DRS": { "start": 1, "count": 2 }
+      }
+    },
+    {
+      "id": "depart-base-m5-m9",
+      "kind": "DEPART",
+      "role": "AGENT_DEPART",
+      "organization": "PROQUELEC",
+      "wave": "M5-M9-BASE",
+      "revoked": false,
+      "members": [
+        { "suffix": "a", "jobTitle": "Chef d'équipe Départ BT (Enquêteur / Opérateur)" },
+        { "suffix": "b", "jobTitle": "Enquêteur Départ BT (Relevé terrain)" }
+      ],
+      "teamsByDelegation": {
+        "Dakar": { "start": 1, "count": 46 },
+        "DRCO": { "start": 1, "count": 30 },
+        "DRCE": { "start": 1, "count": 26 },
+        "DRN": { "start": 1, "count": 12 },
+        "DRS": { "start": 1, "count": 6 }
+      }
+    },
+    {
+      "id": "depart-renfort-m10-m12",
+      "kind": "DEPART",
+      "role": "AGENT_DEPART",
+      "organization": "PROQUELEC",
+      "wave": "M10-M12-RENFORT",
+      "revoked": true,
+      "members": [
+        { "suffix": "a", "jobTitle": "Chef d'équipe Départ BT — Renfort M10–M12" },
+        { "suffix": "b", "jobTitle": "Enquêteur Départ BT — Renfort M10–M12" }
+      ],
+      "teamsByDelegation": {
+        "Dakar": { "start": 47, "count": 4 },
+        "DRCO": { "start": 31, "count": 5 },
+        "DRCE": { "start": 27, "count": 5 },
+        "DRN": { "start": 13, "count": 2 },
+        "DRS": { "start": 7, "count": 2 }
+      }
+    }
+  ]
+}

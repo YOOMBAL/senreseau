@@ -1,0 +1,21 @@
+{
+  "roles": [
+    {
+      "code": "AUDITEUR_EXTERNE",
+      "label": "Auditeur Qualité Externe (Lecture seule + Audit)",
+      "shortLabel": "Auditeur Externe",
+      "organization": "EXTERNE",
+      "description": "Exemple de rôle supplémentaire déclarable sans modifier le code via RGCS_EXTRA_ROLES_FILE.",
+      "requiresSingleDelegation": false,
+      "allowedEntityTypes": [],
+      "permissions": [
+        "audit:read",
+        "crm:read",
+        "ui:copil"
+      ],
+      "limits": [
+        "Aucune écriture, aucun export SIG, aucun accès ArcGIS ou gestion de comptes."
+      ]
+    }
+  ]
+}
