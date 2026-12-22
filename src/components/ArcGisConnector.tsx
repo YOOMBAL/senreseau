@@ -91,7 +91,11 @@ export function ArcGisConnector({
   const [editDel, setEditDel] = useState<DelegationCode | 'ALL'>('Dakar');
   const [editSd, setEditSd] = useState('');
   const [editEquipe, setEditEquipe] = useState('');
+  const [editOrganization, setEditOrganization] = useState('');
+  const [editJobTitle, setEditJobTitle] = useState('');
+  const [editWave, setEditWave] = useState('');
   const [editExtraPerms, setEditExtraPerms] = useState('');
+  const [editDeniedPerms, setEditDeniedPerms] = useState('');
   const [newUser, setNewUser] = useState({
     username: '',
     fullName: '',
@@ -768,20 +772,29 @@ export function ArcGisConnector({
                         </select>
                         <input value={editEquipe} onChange={(e) => setEditEquipe(e.target.value)} placeholder="Équipe" className="px-1.5 py-0.5 rounded border border-slate-300 text-[10px] font-mono" />
                         <input value={editSd} onChange={(e) => setEditSd(e.target.value)} placeholder="SD" className="px-1.5 py-0.5 rounded border border-slate-300 text-[10px]" />
-                        <input value={editExtraPerms} onChange={(e) => setEditExtraPerms(e.target.value)} placeholder="extraPermissions (virgules)" className="col-span-4 px-1.5 py-0.5 rounded border border-slate-300 text-[10px] font-mono" />
+                        <input value={editOrganization} onChange={(e) => setEditOrganization(e.target.value)} placeholder="Organisation" className="px-1.5 py-0.5 rounded border border-slate-300 text-[10px]" />
+                        <input value={editJobTitle} onChange={(e) => setEditJobTitle(e.target.value)} placeholder="Fonction" className="px-1.5 py-0.5 rounded border border-slate-300 text-[10px]" />
+                        <input value={editWave} onChange={(e) => setEditWave(e.target.value)} placeholder="Vague" className="px-1.5 py-0.5 rounded border border-slate-300 text-[10px]" />
+                        <input value={editExtraPerms} onChange={(e) => setEditExtraPerms(e.target.value)} placeholder="Ajouter permissions (virgules)" className="col-span-3 px-1.5 py-0.5 rounded border border-slate-300 text-[10px] font-mono" />
+                        <input value={editDeniedPerms} onChange={(e) => setEditDeniedPerms(e.target.value)} placeholder="Retirer permissions (virgules)" className="col-span-3 px-1.5 py-0.5 rounded border border-slate-300 text-[10px] font-mono" />
                         <div className="col-span-2 flex gap-1 justify-end">
                           <button
                             type="button"
                             onClick={async () => {
                               try {
                                 const extras = editExtraPerms.split(',').map((s) => s.trim()).filter(Boolean);
+                                const denied = editDeniedPerms.split(',').map((s) => s.trim()).filter(Boolean);
                                 const r = await apiClient.updateUser(session.token!, u.username, {
                                   fullName: editFullName,
                                   role: editRole,
                                   delegation: editDel,
                                   sd: editSd || null,
                                   equipeCode: editEquipe || null,
+                                  organization: editOrganization || null,
+                                  jobTitle: editJobTitle || null,
+                                  wave: editWave || null,
                                   extraPermissions: extras,
+                                  deniedPermissions: denied,
                                 });
                                 setUsers((prev) => prev.map((x) => (x.username === u.username ? r.user : x)));
                                 setEditingUser(null);
@@ -821,7 +834,11 @@ export function ArcGisConnector({
                               setEditDel(u.delegation);
                               setEditSd(u.sd || '');
                               setEditEquipe(u.equipeCode || '');
+                              setEditOrganization(u.organization || '');
+                              setEditJobTitle(u.jobTitle || '');
+                              setEditWave(u.wave || '');
                               setEditExtraPerms((u.extraPermissions || []).join(', '));
+                              setEditDeniedPerms((u.deniedPermissions || []).join(', '));
                             }}
                             className="px-2 py-0.5 rounded bg-slate-200 hover:bg-slate-300 text-slate-800 font-bold text-[10px]"
                           >
